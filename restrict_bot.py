@@ -1157,10 +1157,10 @@ class Database:
         if self.db is None: return []
         try:
             if show_all:
-                cursor = self.db.watchers.find({})
+                cursor = self.db.watchers.find({}).sort([("created_at", 1), ("_id", 1)])
             else:
                 q_filter = {"$or": [{"user_id": user_id}, {"user_id": int(user_id)}, {"user_id": str(user_id)}]}
-                cursor = self.db.watchers.find(q_filter)
+                cursor = self.db.watchers.find(q_filter).sort([("created_at", 1), ("_id", 1)])
             watchers = []
             async for w in cursor:
                 watchers.append(w)
@@ -3000,7 +3000,7 @@ async def tasks_refresh_callback(client: Client, query: CallbackQuery):
         info["needs_refresh"] = True
     await query.answer("✅ Active tasks refreshed!", show_alert=True)
 
-PAGE_SIZE_WATCHERS = 20
+PAGE_SIZE_WATCHERS = 5
 
 def build_watchers_page_ui(user_watchers, page=0, is_admin_view=False):
     total = len(user_watchers)
@@ -3013,7 +3013,7 @@ def build_watchers_page_ui(user_watchers, page=0, is_admin_view=False):
 
     title = "📊 <b>Global Surveillance Mappings (Admin View):</b>\n\n" if is_admin_view else "📊 <b>Your Active Surveillance Channels (Watchers):</b>\n\n"
     text = title
-    text += f"📑 <b>Page:</b> <code>{page + 1}/{total_pages}</code> • Total Watchers: <code>{total}</code>\n"
+    text += f"📑 <b>Page:</b> <code>{page + 1}/{total_pages}</code> • Total Watchers: <code>{total}</code> • <code>{PAGE_SIZE_WATCHERS}</code>/page\n"
     text += "─────────────────────────\n\n"
 
     for rel_idx, w in enumerate(page_items):
@@ -3049,18 +3049,23 @@ def build_watchers_page_ui(user_watchers, page=0, is_admin_view=False):
 
         text += "\n"
 
-    nav_buttons = []
-    if total_pages > 1:
-        prev_page = page - 1 if page > 0 else total_pages - 1
-        next_page = page + 1 if page < total_pages - 1 else 0
-        admin_flag = 1 if is_admin_view else 0
-        nav_buttons.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"watchers_pg:{prev_page}:{admin_flag}"))
-        nav_buttons.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"watchers_pg:{page}:{admin_flag}"))
-        nav_buttons.append(InlineKeyboardButton("Next ➡️", callback_data=f"watchers_pg:{next_page}:{admin_flag}"))
+    text += "<i>Routes are ordered oldest → newest; the latest watcher is on the last page.</i>\n"
 
     full_markup = []
-    if nav_buttons:
-        full_markup.append(nav_buttons)
+    if total_pages > 1:
+        admin_flag = 1 if is_admin_view else 0
+        prev_page = page - 1 if page > 0 else total_pages - 1
+        next_page = page + 1 if page < total_pages - 1 else 0
+        nav_row = [InlineKeyboardButton("⬅️ Prev", callback_data=f"watchers_pg:{prev_page}:{admin_flag}")]
+        if total_pages <= 3:
+            page_start, page_end = 0, total_pages - 1
+        else:
+            page_start = max(0, min(page - 1, total_pages - 3))
+            page_end = min(total_pages - 1, page_start + 2)
+        for p in range(page_start, page_end + 1):
+            nav_row.append(InlineKeyboardButton(f"• {p + 1} •" if p == page else str(p + 1), callback_data=f"watchers_pg:{p}:{admin_flag}"))
+        nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"watchers_pg:{next_page}:{admin_flag}"))
+        full_markup.append(nav_row)
 
     full_markup.append([
         InlineKeyboardButton("🛰️ New Watcher", callback_data="watch_manual"),
@@ -3089,7 +3094,7 @@ async def view_watchers_callback(client: Client, query: CallbackQuery):
         return await query.answer("⛔ Access Denied", show_alert=True)
 
     q_filter = {"$or": [{"user_id": user_id}, {"user_id": int(user_id)}, {"user_id": str(user_id)}]}
-    user_watchers = await db.db.watchers.find(q_filter).to_list(length=None)
+    user_watchers = await db.db.watchers.find(q_filter).sort([("created_at", 1), ("_id", 1)]).to_list(length=None)
 
     if not user_watchers:
         empty_kb = InlineKeyboardMarkup([
@@ -4559,14 +4564,16 @@ async def watch_setup(client: Client, message: Message):
     is_restricted, status_text = await check_link_restriction(user_id, link_text)
     
     source_thread_id = None
+    # A normal post link is t.me/<chat>/<message>: the second segment is a MESSAGE id,
+    # not a forum topic. Only a 3-segment chat/topic/message link carries a topic.
     if "t.me/c/" in link_text:
-        parts = link_text.split("t.me/c/")[1].split("/")
-        if len(parts) >= 2 and parts[1].isdigit():
-            source_thread_id = int(parts[1])
+        parts = link_text.split("t.me/c/")[1].split("?")[0].strip("/").split("/")
+        if len(parts) >= 3 and parts[1].strip().isdigit():
+            source_thread_id = int(parts[1].strip())
     elif "t.me/" in link_text:
-        parts = link_text.split("t.me/")[1].split("/")
-        if len(parts) >= 2 and parts[1].isdigit():
-            source_thread_id = int(parts[1])
+        parts = link_text.split("t.me/")[1].split("?")[0].strip("/").split("/")
+        if len(parts) >= 3 and parts[1].strip().isdigit():
+            source_thread_id = int(parts[1].strip())
     
     await wait_msg.delete()
     
@@ -4995,7 +5002,8 @@ def parse_channel_input(raw_text: str):
         segs = clean.split("/")
         cid_str = segs[0].strip()
         chat_id = int(f"-100{cid_str}") if not cid_str.startswith("-100") else int(cid_str)
-        if len(segs) > 1 and segs[1].strip().isdigit():
+        # chat/message = post link; chat/topic/message = forum topic link
+        if len(segs) >= 3 and segs[1].strip().isdigit():
             thread_id = int(segs[1].strip())
     elif "t.me/" in target_spec:
         clean = target_spec.split("t.me/")[1].strip("/")
@@ -5003,6 +5011,8 @@ def parse_channel_input(raw_text: str):
         chat_id = segs[0].strip()
         if not chat_id.startswith("+"):
             chat_id = chat_id.lstrip("@")
+        if len(segs) >= 3 and segs[1].strip().isdigit():
+            thread_id = int(segs[1].strip())
     elif "/" in target_spec:
         segs = target_spec.split("/")
         cid_str = segs[0].strip()
@@ -5135,125 +5145,123 @@ def build_channel_memory_ui(saved_channels: list, page: int = 1, page_size: int 
     ch_type = str(channel_type or "dest").lower()
     total_channels = len(saved_channels)
     total_pages = max(1, math.ceil(total_channels / page_size)) if total_channels > 0 else 1
-    
-    if page < 1: page = 1
-    if page > total_pages: page = total_pages
-    
+    page = max(1, min(page, total_pages))
+
     start_idx = (page - 1) * page_size
     end_idx = min(start_idx + page_size, total_channels)
     page_channels = saved_channels[start_idx:end_idx]
-    
-    buttons = []
-    
+
     is_source = (ch_type == "source")
     type_label = "SOURCE" if is_source else "DESTINATION"
     type_icon = "📥" if is_source else "📤"
-    
-    if mode in ["delete", "source_delete", "dest_delete"]:
-        header_text = (
+    mode_key = str(mode or "select")
+    base_mode = "view" if mode_key in ["source_view", "dest_view"] else ("delete" if mode_key in ["source_delete", "dest_delete"] else mode_key)
+
+    if base_mode == "delete":
+        header = (
             f"🗑️ <b>MANAGE / DELETE SAVED {type_label} CHANNELS (Page {page}/{total_pages})</b>\n"
             "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
-            f"<i>Click on any {type_label.lower()} channel below to directly remove it from memory:</i>\n"
+            "Full channel names are listed below. Tap a number to remove that channel.\n\n"
         )
-        for i, ch in enumerate(page_channels, start=start_idx + 1):
-            ch_id = ch["channel_id"]
-            thread_id = ch.get("thread_id") or 0
-            title = ch.get("channel_title") or f"Chat {ch_id}"
-            emoji = ch.get("emoji") or get_channel_emoji(i, title)
-            btn_text = f"❌ Remove: {emoji} {title[:20]}"
-            callback_data = f"ch_del:{ch_id}:{thread_id}:{page}:{ch_type}"
-            buttons.append([InlineKeyboardButton(btn_text, callback_data=callback_data)])
-    elif mode in ["view", "source_view", "dest_view"]:
-        header_text = (
+    elif base_mode == "view":
+        header = (
             f"{type_icon} <b>SAVED {type_label} CHANNELS (Page {page}/{total_pages})</b>\n"
             "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
-            f"📊 <b>Total {type_label.capitalize()} Channels in Memory:</b> <code>{total_channels}</code>\n\n"
-            f"<i>Click on any {type_label.lower()} channel below to view details, delete it, or manage settings:</i>\n"
+            f"📊 <b>Total {type_label.capitalize()} Channels in Memory:</b> <code>{total_channels}</code>\n"
+            "Full names are listed below; tap a number to inspect, delete or manage it.\n\n"
         )
-        for i, ch in enumerate(page_channels, start=start_idx + 1):
-            ch_id = ch["channel_id"]
-            thread_id = ch.get("thread_id") or 0
-            title = ch.get("channel_title") or f"Chat {ch_id}"
-            emoji = ch.get("emoji") or get_channel_emoji(i, title)
-            btn_text = f"{emoji} {i}. {title[:22]}"
-            callback_data = f"ch_inspect:{ch_id}:{thread_id}:{page}:{ch_type}"
-            buttons.append([InlineKeyboardButton(btn_text, callback_data=callback_data)])
-    elif mode == "watch_select":
-        header_text = (
+    elif mode_key == "watch_select":
+        header = (
             f"👀 <b>SELECT SAVED SOURCE CHANNEL TO WATCH (Page {page}/{total_pages})</b>\n"
             "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
-            "<i>Click on any saved source channel below to immediately start real-time forwarding/watching:</i>\n"
+            "Tap a number below to start a real-time watcher for that source.\n\n"
         )
-        for i, ch in enumerate(page_channels, start=start_idx + 1):
-            ch_id = ch["channel_id"]
-            thread_id = ch.get("thread_id") or 0
-            title = ch.get("channel_title") or f"Chat {ch_id}"
-            emoji = ch.get("emoji") or get_channel_emoji(i, title)
-            btn_text = f"👀 {emoji} {i}. {title[:20]}"
-            callback_data = f"ch_watch_sel:{ch_id}:{thread_id}"
-            buttons.append([InlineKeyboardButton(btn_text, callback_data=callback_data)])
-    else:  # mode == "select" (quick-select destination during transfer)
-        header_text = (
+    else:
+        header = (
             f"👑 <b>QUICK-SELECT DESTINATION CHANNEL (Page {page}/{total_pages})</b> 👑\n"
             "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
-            "<i>Select a saved destination channel from memory below (or enter a new ID/link):</i>\n"
+            "Tap a number below to use that saved destination.\n\n"
         )
-        for i, ch in enumerate(page_channels, start=start_idx + 1):
-            ch_id = ch["channel_id"]
-            thread_id = ch.get("thread_id") or 0
-            title = ch.get("channel_title") or f"Chat {ch_id}"
-            emoji = ch.get("emoji") or get_channel_emoji(i, title)
-            btn_text = f"{emoji} {i}. {title[:22]}"
-            callback_data = f"ch_sel:{ch_id}:{thread_id}"
-            buttons.append([InlineKeyboardButton(btn_text, callback_data=callback_data)])
 
-    # Pagination navigation row
-    nav_row = []
+    list_lines = []
+    for i, ch in enumerate(page_channels, start=start_idx + 1):
+        ch_id = ch["channel_id"]
+        thread_id = ch.get("thread_id")
+        try:
+            thread_id = int(thread_id) if thread_id else None
+        except (TypeError, ValueError):
+            thread_id = None
+        title = str(ch.get("channel_title") or f"Chat {ch_id}").replace("\n", " ").strip()
+        emoji = ch.get("emoji") or get_channel_emoji(i, title)
+        th = f" [Topic {thread_id}]" if thread_id else ""
+        list_lines.append(f"{i}. {emoji} {title}{th}")
+
+    list_block = "<pre><code>" + html.escape("\n".join(list_lines) if list_lines else "(No saved channels)") + "</code></pre>\n"
+    footer_text = f"\n▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n💎 <i>Showing {start_idx + 1 if total_channels else 0}–{end_idx} of {total_channels} saved {type_label.lower()} channels • {page_size}/Page</i>"
+
+    buttons = []
+    for i, ch in enumerate(page_channels, start=start_idx + 1):
+        ch_id = ch["channel_id"]
+        thread_id = ch.get("thread_id")
+        try:
+            thread_id = int(thread_id) if thread_id else 0
+        except (TypeError, ValueError):
+            thread_id = 0
+        if base_mode == "delete":
+            label = f"❌ {i}"
+            callback_data = f"ch_del:{ch_id}:{thread_id}:{page}:{ch_type}"
+        elif base_mode == "view":
+            label = f"{i}"
+            callback_data = f"ch_inspect:{ch_id}:{thread_id}:{page}:{ch_type}"
+        elif mode_key == "watch_select":
+            label = f"👀 {i}"
+            callback_data = f"ch_watch_sel:{ch_id}:{thread_id}"
+        else:
+            label = f"{i}"
+            callback_data = f"ch_sel:{ch_id}:{thread_id}"
+        buttons.append([InlineKeyboardButton(label, callback_data=callback_data)])
+
     if total_pages > 1:
-        if page > 1:
-            nav_row.append(InlineKeyboardButton("◀️ Prev", callback_data=f"ch_page:{page-1}:{mode}:{ch_type}"))
-        nav_row.append(InlineKeyboardButton(f"📄 {page}/{total_pages}", callback_data=f"ch_page:{page}:{mode}:{ch_type}"))
-        if page < total_pages:
-            nav_row.append(InlineKeyboardButton("Next ▶️", callback_data=f"ch_page:{page+1}:{mode}:{ch_type}"))
+        nav_row = [InlineKeyboardButton("◀️ Prev", callback_data=f"ch_page:{max(1, page - 1)}:{mode_key}:{ch_type}")]
+        if total_pages <= 3:
+            page_start, page_end = 1, total_pages
+        else:
+            page_start = max(1, min(page - 1, total_pages - 2))
+            page_end = min(total_pages, page_start + 2)
+        for p in range(page_start, page_end + 1):
+            nav_row.append(InlineKeyboardButton(f"• {p} •" if p == page else str(p), callback_data=f"ch_page:{p}:{mode_key}:{ch_type}"))
+        nav_row.append(InlineKeyboardButton("Next ▶️", callback_data=f"ch_page:{min(total_pages, page + 1)}:{mode_key}:{ch_type}"))
         buttons.append(nav_row)
 
-    # Bottom management action row
-    if mode in ["delete", "source_delete", "dest_delete"]:
+    if base_mode == "delete":
         buttons.append([
             InlineKeyboardButton("🔙 Back to Channel List", callback_data=f"ch_page:{page}:{ch_type}_view:{ch_type}"),
             InlineKeyboardButton("❌ Close", callback_data="ch_close")
         ])
-    elif mode in ["view", "source_view", "dest_view"]:
+    elif base_mode == "view":
         add_btn_text = "➕ Add Source Channel" if is_source else "➕ Add Destination Channel"
         add_cb = "prompt_add_source" if is_source else "prompt_add_dest"
-        del_cb = f"ch_page:{page}:{ch_type}_delete:{ch_type}"
         action_row = [InlineKeyboardButton(add_btn_text, callback_data=add_cb)]
         if total_channels > 0:
-            action_row.append(InlineKeyboardButton("🗑️ Bulk Delete Mode", callback_data=del_cb))
+            action_row.append(InlineKeyboardButton("🗑️ Bulk Delete Mode", callback_data=f"ch_page:{page}:{ch_type}_delete:{ch_type}"))
         buttons.append(action_row)
         buttons.append([InlineKeyboardButton("❌ Close", callback_data="ch_close")])
-    elif mode == "watch_select":
-        action_row = [
+    elif mode_key == "watch_select":
+        buttons.append([
             InlineKeyboardButton("➕ Add Source", callback_data="prompt_add_source"),
             InlineKeyboardButton("✏️ Manual Link", callback_data="watch_manual"),
             InlineKeyboardButton("🛑 Cancel", callback_data="cancel_setup")
-        ]
-        buttons.append(action_row)
-    else:  # destination select
+        ])
+    else:
         action_row = [InlineKeyboardButton("✏️ Enter Other ID/Link", callback_data="ch_manual")]
         if total_channels > 0:
             action_row.append(InlineKeyboardButton("🗑️ Delete Channels", callback_data=f"ch_page:{page}:dest_delete:dest"))
         action_row.append(InlineKeyboardButton("🛑 Cancel", callback_data="cancel_setup"))
         buttons.append(action_row)
-    
-    footer_text = f"\n▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n💎 <i>Showing {start_idx + 1 if total_channels else 0}–{end_idx} of {total_channels} saved {type_label.lower()} channels • 10/Page</i>"
-    return header_text + footer_text, InlineKeyboardMarkup(buttons)
 
-def cleanup_stale_pending_tasks():
-    now = time.time()
-    stale_keys = [uid for uid, t in PENDING_TASKS.items() if now - t.get("created_at", now) > 900]
-    for uid in stale_keys:
-        PENDING_TASKS.pop(uid, None)
+    return header + list_block + footer_text, InlineKeyboardMarkup(buttons)
+
+
 
 @app.on_callback_query(filters.regex(r"^dm_dest:(saved_messages|bot_chat|back)$"))
 async def dm_dest_choice_callback(client: Client, query: CallbackQuery):
@@ -6524,6 +6532,7 @@ async def finalize_watcher_setup(client, message, data, delay, user_id=None):
     src_link = data['link']
     source_id = None
     source_title = "Unknown Source"
+    source_chat = None
     
     user_session = await db.get_session(user_id)
     api_id = await db.get_api_id(user_id)
@@ -6564,15 +6573,15 @@ async def finalize_watcher_setup(client, message, data, delay, user_id=None):
             source_id = int("-100" + chat_str)
             join_target = source_id
             try:
-                chat = await user_client.get_chat(source_id)
-                source_title = chat.title or str(source_id)
+                source_chat = await user_client.get_chat(source_id)
+                source_title = source_chat.title or str(source_id)
             except Exception:
                 source_title = str(source_id)
         else:
             username = src_link.replace("https://", "").replace("http://", "").replace("t.me/", "").split("/")[0]
-            chat = await user_client.get_chat(username)
-            source_id = chat.id
-            source_title = chat.title or str(source_id)
+            source_chat = await user_client.get_chat(username)
+            source_id = source_chat.id
+            source_title = source_chat.title or str(source_id)
             join_target = username 
             
         try: 
@@ -6590,6 +6599,9 @@ async def finalize_watcher_setup(client, message, data, delay, user_id=None):
     except Exception as e:
         return await message.reply(f"❌ **Could not access Source.**\nMake sure your User Account is a member of that channel.\nError: `{e}`")
 
+    # A non-forum source has no topics; never store a message id as a topic.
+    source_thread_id = data.get('source_thread_id') if getattr(source_chat, "is_forum", False) else None
+
     dest_chat_id = data.get('dest_chat_id')
     
     if dest_chat_id and dest_chat_id != user_id: 
@@ -6601,7 +6613,7 @@ async def finalize_watcher_setup(client, message, data, delay, user_id=None):
         user_id=user_id,
         source_id=source_id,
         dest_id=dest_chat_id,
-        source_thread=data.get('source_thread_id'),
+        source_thread=source_thread_id,
         dest_thread=data.get('dest_thread_id'),
         delay=delay,
         is_restricted=data['is_restricted'],
@@ -6617,7 +6629,7 @@ async def finalize_watcher_setup(client, message, data, delay, user_id=None):
             channel_id=source_id,
             channel_title=source_title,
             channel_type="source",
-            thread_id=data.get('source_thread_id')
+            thread_id=source_thread_id
         )
         if dest_chat_id and dest_chat_id != user_id:
             await db.save_channel(
@@ -6635,7 +6647,7 @@ async def finalize_watcher_setup(client, message, data, delay, user_id=None):
     await message.reply(
         f"✅ **Watcher/Routing Active!**\n\n"
         f"👀 Source: `{source_title}`\n"
-        f"📂 Source Topic: `{data.get('source_thread_id', 'All')}`\n"
+        f"📂 Source Topic: `{source_thread_id or 'All'}`\n"
         f"🎯 Destination: `{data.get('dest_title')}`\n"
         f"📂 Dest Topic: `{data.get('dest_thread_id', 'None')}`\n"
         f"⏱ Delay: `{delay}s`\n"
@@ -8914,7 +8926,10 @@ async def main():
                     if target_source:
                         try:
                             await user_client.get_chat_member(target_source, "me")
-                            await user_client.get_chat(target_source)
+                            chat_obj = await user_client.get_chat(target_source)
+                            if w.get('source_thread') and not getattr(chat_obj, "is_forum", False):
+                                await db.db.watchers.update_one({'_id': w['_id']}, {'$set': {'source_thread': None}})
+                                print(f"♻️ [WATCHERS] Cleared invalid topic {w.get('source_thread')} for non-forum source {target_source}")
                             async for _ in user_client.get_chat_history(target_source, limit=1):
                                 break
                         except Exception:
