@@ -539,3 +539,16 @@ def test_safe_copy_message_treats_none_as_failure():
 
     assert asyncio.run(rb.safe_copy_message(FakeClient())) is None
     assert asyncio.run(rb.safe_copy_message(FakeOkClient())) is not None
+
+def test_tamiltv_promo_removed_only():
+    src = "<b>Movie.mkv</b>\nJoin @Tamiltvtoonsofficial\n@OtherChannel\nhttps://t.me/Tamiltvtoonsofficial"
+    out = rb.strip_tamiltv_promo(src)
+    assert "tamiltvtoonsofficial" not in out.lower()
+    assert "Movie.mkv" in out
+    assert "@OtherChannel" in out
+
+    anchor = '<b>Title</b> <a href="https://t.me/Tamiltvtoonsofficial">Join</a> keep'
+    aout = rb.strip_tamiltv_promo(anchor)
+    assert "tamiltvtoonsofficial" not in aout.lower()
+    assert "Title" in aout and "keep" in aout
+
