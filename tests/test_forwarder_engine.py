@@ -552,3 +552,8 @@ def test_tamiltv_promo_removed_only():
     assert "tamiltvtoonsofficial" not in aout.lower()
     assert "Title" in aout and "keep" in aout
 
+    fn = "@Tamiltvtoonsofficial - Ramayana (2026) 720p.mkv"
+    assert rb.sanitize_filename(fn) == "Ramayana (2026) 720p.mkv"
+    line, ok = rb._process_media_line("<b>" + fn + "</b>")
+    assert ok and line == "<b>Ramayana (2026) 720p.mkv</b>"
+

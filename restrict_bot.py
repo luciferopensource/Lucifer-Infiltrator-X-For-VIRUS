@@ -1864,6 +1864,8 @@ def strip_tamiltv_promo(text: str) -> str:
         line = re.sub(r'[ \t]{2,}', ' ', line)
         line = re.sub(r'\s+([,.;:!?])', lambda m: m.group(1), line)
         line = re.sub(r'(?:\s*[|•·\-–—]\s*){2,}', ' ', line)
+        line = re.sub(r'^((?:<[^>]+>)*)[\s\-–—|•·:;,]+', lambda m: m.group(1), line)
+        line = re.sub(r'[\s\-–—|•·:;,]+((?:</[^>]+>)+)$', lambda m: m.group(1), line)
         line = re.sub(r'^[\s\-–—|•·:;,]+', '', line)
         line = re.sub(r'[\s\-–—|•·:;,]+$', '', line)
         plain = re.sub(r'<[^>]+>', '', line).strip()
@@ -2305,6 +2307,7 @@ def prepare_caption_fallback(caption: str, file_size_bytes: int = 0) -> str:
 
 def sanitize_filename(filename: str) -> str:
     if not filename: return "unnamed_file.dat"
+    filename = strip_tamiltv_promo(filename)
     filename = re.sub(r'[:]', "-", filename)
     filename = re.sub(r'[\\/*?"<>|]', "", filename)
     
@@ -2347,6 +2350,7 @@ def sanitize_filename(filename: str) -> str:
     return final_name or "unnamed_file.dat"
 
 def _process_media_line(line_html: str) -> tuple[str, bool]:
+    line_html = strip_tamiltv_promo(line_html)
     stem, ext, split_suffix, closing_tags = parse_media_extension_and_split(line_html)
     if not ext:
         return line_html, False
