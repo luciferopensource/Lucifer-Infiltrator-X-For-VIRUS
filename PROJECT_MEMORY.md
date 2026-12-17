@@ -276,9 +276,9 @@ Comprehensive code audit conducted by Senior Software Engineer and Code Auditor.
 
 ## Tamiltv promo link cleanup (2026-12-17)
 
-- **Branch / commit:** `main` @ `f081a75`
+- **Branch / commit:** `main` @ `7465b6d`
 - **Files touched:** `restrict_bot.py`, `tests/test_forwarder_engine.py`, `PROJECT_MEMORY.md`
-- **Work done:** added `strip_tamiltv_promo()` to remove only `@Tamiltvtoonsofficial`, its `t.me`/`telegram.me` URL and HTML/Markdown anchor; wired before the Cloud Engine branch in `smart_caption()` and into `prepare_caption_fallback()`. The Lucifer Cloud Engine template and branding are preserved apart from that one promo line.
+- **Work done:** added `strip_tamiltv_promo()` to remove only `@Tamiltvtoonsofficial`, its `t.me`/`telegram.me` URL and HTML/Markdown anchor; wired before the Cloud Engine branch in `smart_caption()` and into `prepare_caption_fallback()`. Also runs before filename sanitisation and caption title-line cleaning, so the separator left by a leading `@Tamiltvtoonsofficial - ` prefix is removed with it. The Lucifer Cloud Engine template and branding are preserved apart from that one promo line.
 - **Tests actually run:** `pytest tests/test_forwarder_engine.py -q --tb=line` → **94 passed** (2026-12-17).
 - **Not verified:** no live Telegram forward was executed.
 - **Next action:** redeploy and confirm a live caption no longer contains the link.
