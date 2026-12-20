@@ -131,6 +131,11 @@ LOGIN_SYSTEM = os.environ.get("LOGIN_SYSTEM", "True").lower() == "true"
 ALLOW_OPEN_ACCESS = os.environ.get("ALLOW_OPEN_ACCESS", "false").lower() == "true"
 ERROR_MESSAGE = os.environ.get("ERROR_MESSAGE", "True").lower() == "true"
 WAITING_TIME = int(os.environ.get("WAITING_TIME", 3))
+# Restart/crash banner clock offset in minutes (default IST +05:30; set 0 for UTC).
+try:
+    BOT_TIMEZONE_OFFSET_MINUTES = int(os.environ.get("BOT_TIMEZONE_OFFSET_MINUTES", "330"))
+except ValueError:
+    BOT_TIMEZONE_OFFSET_MINUTES = 330
 
 # --- AUTHORIZATION & ADMIN CONFIGURATION ---
 def _parse_env_ids(*keys):
@@ -1786,7 +1791,7 @@ async def auth_gatekeeper(client: Client, message: Message):
     if getattr(message, "service", False) or getattr(message, "empty", False):
         return
     user_id = message.from_user.id if message.from_user else 0
-    if not user_id or getattr(message.from_user, "is_bot", False):
+    if not user_id or getattr(message.from_user, "is_bot", False) or getattr(message, "outgoing", False):
         return
     if not is_authorized(user_id):
         now = time.time()
@@ -1878,6 +1883,8 @@ async def callback_auth_gatekeeper(client: Client, query: CallbackQuery):
 
 @app.on_message(filters.private, group=-1)
 async def ask_listener(client, message):
+    if getattr(message, "outgoing", False) or not message.from_user or getattr(message.from_user, "is_bot", False):
+        return
     chat_id = message.chat.id
     pending = [(k, v) for k, v in ASK_FUTURES.items() if k[0] == chat_id]
     if not pending:
@@ -1903,7 +1910,7 @@ async def clear_pending_prompts_on_command(client, message):
     if not message.chat or message.chat.type != enums.ChatType.PRIVATE:
         return
     user_id = message.from_user.id if message.from_user else 0
-    if not user_id or getattr(message.from_user, "is_bot", False):
+    if not user_id or getattr(message.from_user, "is_bot", False) or getattr(message, "outgoing", False):
         return
     PENDING_ROLE_ACTION.pop(user_id, None)
     PENDING_ADD_CHANNEL.pop(user_id, None)
@@ -5910,8 +5917,12 @@ async def unwatch_callback(client, query):
 # --- CORE: receive links / start tasks / processing / cancel checks ---
 # ==============================================================================
 
-@app.on_message((filters.text | filters.caption | filters.forwarded) & filters.private & ~filters.regex(r"^/"))
+@app.on_message((filters.text | filters.caption | filters.forwarded) & filters.private & ~filters.regex(r"^/") & ~filters.bot & ~filters.me)
 async def save(client: Client, message: Message):
+    # Never process bot-originated / outgoing messages: replying to our own message
+    # (for example the restart notice) would trigger an endless "Access Denied" loop.
+    if getattr(message, "outgoing", False) or not message.from_user or getattr(message.from_user, "is_bot", False):
+        return
     user_id = message.from_user.id
     if not is_authorized(user_id):
         return await message.reply('⛔ <b>Access Denied:</b> You are not authorized to use this bot.', quote=True)
@@ -8122,7 +8133,8 @@ async def send_log(text: str):
 
 def build_restart_notice(now=None, kind: str = "restart", detail: str = None) -> str:
     """Styled startup / crash banner with local time (HH:MM:SS) and date (DD/MM/YYYY)."""
-    now = now or datetime.datetime.now()
+    if now is None:
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) + datetime.timedelta(minutes=BOT_TIMEZONE_OFFSET_MINUTES)
     time_str = now.strftime("%H:%M:%S")
     date_str = now.strftime("%d/%m/%Y")
     if kind == "crash":

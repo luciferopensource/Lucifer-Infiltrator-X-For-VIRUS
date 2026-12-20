@@ -550,7 +550,7 @@ Every configuration parameter is derived directly from the application source co
 * **Confirmations:** Kick, Delete User, Remove Role, Remove Account, Logout and Login-with-existing-account all show a **Yes / No** confirmation card before doing anything.
 * **Persistence:** Bot-managed owners/admins are stored in the `bot_roles` MongoDB collection and loaded at startup. Environment admins can also be disabled from the bot (stored as a `removed` override row, restored with `/addadmin`); the environment owner (`OWNER_ID`) stays protected from bot-side removal.
 * **Directory delete:** Removes the user record, clears their session/accounts, stops their client, cancels tasks and revokes any bot-managed role. The environment owner and your own account cannot be deleted.
-* **Startup / crash notice:** Every restart (and unhandled crash after startup) sends a styled banner with `HH:MM:SS` time and `DD/MM/YYYY` date to the log channel (`LOG_CHANNEL`) and the owner's chat with the bot.
+* **Startup / crash notice:** Every restart (and unhandled crash after startup) sends a styled banner with `HH:MM:SS` time and `DD/MM/YYYY` date to the log channel (`LOG_CHANNEL`) and the owner's chat with the bot. Time uses IST (+05:30) by default (`BOT_TIMEZONE_OFFSET_MINUTES`, set `0` for UTC). Bot/outgoing messages are ignored by handlers so the bot can never reply-loop to its own notice.
 
 ---
 

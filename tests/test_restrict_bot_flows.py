@@ -167,6 +167,34 @@ class TestRestartNotice:
         monkeypatch.setattr(rb, "ENV_SUPER_ADMINS", {111, 444})
         assert rb._restart_notice_recipients() == {111, 222}
 
+    def test_restart_banner_default_uses_configured_timezone(self, monkeypatch):
+        import datetime as _dt
+        fixed_utc = _dt.datetime(2026, 12, 20, 22, 31, 45, tzinfo=_dt.timezone.utc)
+        class FakeDateTime:
+            @staticmethod
+            def now(tz=None):
+                return fixed_utc if tz else fixed_utc.replace(tzinfo=None)
+        monkeypatch.setattr(rb, "datetime", SimpleNamespace(
+            datetime=FakeDateTime, timezone=_dt.timezone, timedelta=_dt.timedelta
+        ))
+        monkeypatch.setattr(rb, "BOT_TIMEZONE_OFFSET_MINUTES", 330)
+        text = rb.build_restart_notice()
+        assert "Restart Time: 04:01:45" in text
+        assert "Date: 21/12/2026" in text
+
+
+class TestSelfMessageLoopGuard:
+    def test_save_ignores_bot_and_outgoing_messages(self):
+        bot_msg = FakeMessage("Access denied...", user_id=123)
+        bot_msg.from_user.is_bot = True
+        asyncio.run(rb.save(None, bot_msg))
+        assert bot_msg.replies == []
+
+        out_msg = FakeMessage("plain text", user_id=456)
+        out_msg.outgoing = True
+        asyncio.run(rb.save(None, out_msg))
+        assert out_msg.replies == []
+
 
 # ---------------------------------------------------------------------------
 # Dynamic owner/admin roles
