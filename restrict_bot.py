@@ -262,7 +262,8 @@ HELP_PAGES = {
 • Topic-only: include the topic id.
 
 🛠 <b>Manage routes</b>
-• <code>/watchers</code> — list active routes
+• <code>/watchers</code> — list active routes with Copied stats (Today/Weekly/Monthly/Lifetime)
+• Each watcher has inline <b>⏱ Time</b>, <b>🛰 Source</b> and <b>🎯 Dest</b> edit buttons
 • <code>/removetarget src dst</code> — remove one destination
 • <code>/removesource src</code> — remove the source
 • <code>/addsourcechannel</code> / <code>/adddestinationchannel</code> — save peers
@@ -302,7 +303,8 @@ HELP_PAGES = {
 ━━━━━━━━━━━━━━━━━━
 <blockquote expandable>
 • <code>/replace old -&gt; new</code> — add a replacement rule
-• <code>/replace</code> — manage active rules
+• <code>/addreplace</code> — guided wizard: send text → remove or replace → updated to memory
+• <code>/replace</code> — view, edit, delete or clear active rules
 • <code>/clearreplace</code> — delete all rules
 • <code>/setthumb</code> — reply to a photo to set the thumbnail
 • <code>/viewthumb</code> — preview the active thumbnail
@@ -1291,6 +1293,83 @@ class Database:
             await self.db.watchers.delete_one(query)
         return result.modified_count > 0
 
+    async def update_watcher_delay(self, user_id, source_id, source_thread, delay):
+        if self.db is None: return False
+        try:
+            query = {
+                "source_id": int(source_id),
+                "source_thread": int(source_thread) if source_thread else None,
+                "$or": [{"user_id": user_id}, {"user_id": int(user_id)}, {"user_id": str(user_id)}]
+            }
+            res = await self.db.watchers.update_one(query, {"$set": {"delay": int(delay)}})
+            return res.matched_count > 0
+        except Exception:
+            return False
+
+    async def update_watcher_source(self, user_id, old_source_id, old_source_thread, new_source_id, new_source_thread, new_source_title):
+        if self.db is None: return False
+        try:
+            user_clause = {"$or": [{"user_id": user_id}, {"user_id": int(user_id)}, {"user_id": str(user_id)}]}
+            query = {
+                "source_id": int(old_source_id),
+                "source_thread": int(old_source_thread) if old_source_thread else None,
+                **user_clause
+            }
+            doc = await self.db.watchers.find_one(query)
+            if not doc:
+                return False
+            new_thread_val = int(new_source_thread) if new_source_thread else None
+            duplicate = await self.db.watchers.find_one({
+                "source_id": int(new_source_id),
+                "source_thread": new_thread_val,
+                **user_clause,
+                "_id": {"$ne": doc.get("_id")}
+            })
+            if duplicate:
+                return False
+            res = await self.db.watchers.update_one(
+                {"_id": doc.get("_id")},
+                {"$set": {
+                    "source_id": int(new_source_id),
+                    "source_thread": new_thread_val,
+                    "source_title": new_source_title or str(new_source_id)
+                }}
+            )
+            return (res.modified_count > 0 or res.matched_count > 0)
+        except Exception:
+            return False
+
+    async def update_watcher_target(self, user_id, source_id, source_thread, target_idx, new_dest_id, new_dest_thread, new_dest_title):
+        if self.db is None: return False
+        try:
+            query = {
+                "source_id": int(source_id),
+                "source_thread": int(source_thread) if source_thread else None,
+                "$or": [{"user_id": user_id}, {"user_id": int(user_id)}, {"user_id": str(user_id)}]
+            }
+            doc = await self.db.watchers.find_one(query)
+            if not doc:
+                return False
+            targets = doc.get("targets", [])
+            if not targets and 'dest_id' in doc:
+                targets = [{"dest_id": doc['dest_id'], "dest_thread": doc.get('dest_thread'), "dest_title": doc.get('dest_title')}]
+            target_idx = int(target_idx)
+            if target_idx < 0 or target_idx >= len(targets):
+                return False
+            new_thread_val = int(new_dest_thread) if new_dest_thread else None
+            targets[target_idx] = {
+                "dest_id": int(new_dest_id),
+                "dest_thread": new_thread_val,
+                "dest_title": new_dest_title or str(new_dest_id)
+            }
+            update_fields = {"targets": targets}
+            if target_idx == 0 and 'dest_id' in doc:
+                update_fields.update({"dest_id": int(new_dest_id), "dest_thread": new_thread_val, "dest_title": new_dest_title or str(new_dest_id)})
+            res = await self.db.watchers.update_one({"_id": doc.get("_id")}, {"$set": update_fields})
+            return (res.modified_count > 0 or res.matched_count > 0)
+        except Exception:
+            return False
+
 db = Database(DB_URI, DB_NAME)
 
 # ==============================================================================
@@ -1914,6 +1993,8 @@ async def clear_pending_prompts_on_command(client, message):
         return
     PENDING_ROLE_ACTION.pop(user_id, None)
     PENDING_ADD_CHANNEL.pop(user_id, None)
+    PENDING_WATCHER_EDIT.pop(user_id, None)
+    PENDING_REPLACE_WIZARD.pop(user_id, None)
 
 # ==============================================================================
 
@@ -1988,6 +2069,8 @@ USER_SEMAPHORES = defaultdict(lambda: asyncio.Semaphore(USER_SEMAPHORE_LIMIT))
 PENDING_TASKS = {}
 PENDING_ADD_CHANNEL = {}  # user_id -> prompt_message_id
 PENDING_ROLE_ACTION = {}  # user_id -> {"action": "add_admin"|"add_owner", ...}
+PENDING_WATCHER_EDIT = {}  # user_id -> pending watcher timing/source/destination edit
+PENDING_REPLACE_WIZARD = {}  # user_id -> guided caption-renaming rule wizard state
 PROGRESS = {}
 SESSION_STRING_SIZE = 351
 
@@ -3377,60 +3460,135 @@ async def tasks_refresh_callback(client: Client, query: CallbackQuery):
         info["needs_refresh"] = True
     await query.answer("✅ Active tasks refreshed!", show_alert=True)
 
-PAGE_SIZE_WATCHERS = 5
+PAGE_SIZE_WATCHERS = 4
+WATCHERS_TEXT_LIMIT = 3800
 
-def build_watchers_page_ui(user_watchers, page=0, is_admin_view=False):
+
+def _watcher_targets_list(w):
+    """Return normalized destination list for both modern and legacy watcher docs."""
+    targets = list(w.get("targets", []) or [])
+    if not targets and 'dest_id' in w:
+        targets = [{
+            "dest_id": w.get('dest_id'),
+            "dest_thread": w.get('dest_thread'),
+            "dest_title": w.get('dest_title')
+        }]
+    return targets
+
+
+async def build_watchers_page_ui(user_watchers, page=0, is_admin_view=False):
     total = len(user_watchers)
-    total_pages = max(1, math.ceil(total / PAGE_SIZE_WATCHERS))
-    page = max(0, min(page, total_pages - 1))
+    admin_flag = 1 if is_admin_view else 0
 
-    start_idx = page * PAGE_SIZE_WATCHERS
-    end_idx = min(start_idx + PAGE_SIZE_WATCHERS, total)
-    page_items = user_watchers[start_idx:end_idx]
+    # Pre-fetch stats once per owning user so each watcher can show its channel counters.
+    stats_by_user = {}
+    for w in user_watchers:
+        try:
+            owner_uid = int(w.get("user_id") or 0)
+        except (TypeError, ValueError):
+            owner_uid = 0
+        if owner_uid and owner_uid not in stats_by_user:
+            try:
+                stats_by_user[owner_uid] = await db.get_forward_stats(owner_uid)
+            except Exception:
+                stats_by_user[owner_uid] = {}
 
-    title = "📊 <b>Global Surveillance Mappings (Admin View):</b>\n\n" if is_admin_view else "📊 <b>Your Active Surveillance Channels (Watchers):</b>\n\n"
-    text = title
-    text += f"📑 <b>Page:</b> <code>{page + 1}/{total_pages}</code> • Total Watchers: <code>{total}</code> • <code>{PAGE_SIZE_WATCHERS}</code>/page\n"
-    text += "─────────────────────────\n\n"
+    now = datetime.datetime.now()
+    today_str = now.strftime("%Y-%m-%d")
+    year, week_num, _ = now.isocalendar()
+    week_str = f"{year}-W{week_num:02d}"
+    month_str = now.strftime("%Y-%m")
 
-    for rel_idx, w in enumerate(page_items):
-        idx = start_idx + rel_idx + 1
-        src_id = w['source_id']
-        src_thread = w.get('source_thread')
-        src_display = w.get('source_title') or str(src_id)
-        th_info = f" (Topic: {src_thread})" if src_thread else ""
+    def _render(page_size, page_num):
+        total_pages = max(1, math.ceil(total / page_size))
+        page_num = max(0, min(page_num, total_pages - 1))
+        start_idx = page_num * page_size
+        end_idx = min(start_idx + page_size, total)
+        page_items = user_watchers[start_idx:end_idx]
 
-        targets = w.get('targets', [])
-        if not targets and 'dest_id' in w:
-            targets = [{"dest_id": w['dest_id'], "dest_thread": w.get('dest_thread'), "dest_title": w.get('dest_title')}]
+        title = "📊 <b>Global Surveillance Mappings (Admin View):</b>\n\n" if is_admin_view else "📊 <b>Your Active Surveillance Channels (Watchers):</b>\n\n"
+        text = title
+        text += f"📑 <b>Page:</b> <code>{page_num + 1}/{total_pages}</code> • Total Watchers: <code>{total}</code> • <code>{page_size}</code>/page\n"
+        text += "─────────────────────────\n\n"
 
-        filters_list = w.get('allowed_types', ['All Media'])
-        flt_str = ", ".join(filters_list)
-        fmts = w.get('text_format', [])
-        fmt_str = ", ".join(fmts) if fmts else "Default"
-        delay_val = w.get('delay', 0)
-        owner_info = f" | 👤 <code>{w.get('user_id')}</code>" if is_admin_view else ""
+        for rel_idx, w in enumerate(page_items):
+            idx = start_idx + rel_idx + 1
+            src_id = w.get('source_id')
+            src_thread = w.get('source_thread')
+            src_display = w.get('source_title') or str(src_id)
+            th_info = f" (Topic: {src_thread})" if src_thread else ""
 
-        text += f"<b>{idx}. 📥 {html.escape(src_display)}{th_info}</b>{owner_info}\n"
-        text += f"   <code>{src_id}</code>\n"
-        text += f"   🎛 Filters: {html.escape(flt_str)}\n"
-        text += f"   📝 Format: {html.escape(fmt_str)}\n"
-        text += f"   ⏱ Delay: {delay_val}s\n"
-        text += f"   ⤵️ Targets ({len(targets)}):\n"
+            targets = _watcher_targets_list(w)
+            filters_list = w.get('allowed_types', ['All Media'])
+            flt_str = ", ".join(filters_list)
+            fmts = w.get('text_format', [])
+            fmt_str = ", ".join(fmts) if fmts else "Default"
+            delay_val = w.get('delay', 0)
+            owner_info = f" | 👤 <code>{w.get('user_id')}</code>" if is_admin_view else ""
 
-        for t in targets:
-            dst_id = t.get('dest_id')
-            dst_display = t.get('dest_title') or str(dst_id)
-            dst_th = f" (Topic: {t['dest_thread']})" if t.get('dest_thread') else ""
-            text += f"   • {html.escape(dst_display)}{dst_th} (<code>{dst_id}</code>)\n"
+            try:
+                w_owner = int(w.get("user_id") or 0)
+            except (TypeError, ValueError):
+                w_owner = 0
+            f_stats = stats_by_user.get(w_owner) or {}
+            ch_data = (f_stats.get("channels") or {}).get(str(src_id).replace(".", "_")) or {}
+            today_c = (ch_data.get("daily") or {}).get(today_str, 0)
+            week_c = (ch_data.get("weekly") or {}).get(week_str, 0)
+            month_c = (ch_data.get("monthly") or {}).get(month_str, 0)
+            life_c = ch_data.get("total", 0)
 
-        text += "\n"
+            text += f"<b>{idx}. 📥 {html.escape(str(src_display))}{th_info}</b>{owner_info}\n"
+            text += f"   🆔 <code>{src_id}</code>  •  ⏱ Delay: <b>{delay_val}s</b>\n"
+            text += f"   🎛 Filters: {html.escape(flt_str)}  •  📝 Format: {html.escape(fmt_str)}\n"
+            text += f"   ⤵️ Destinations ({len(targets)}):\n"
+            for t in targets:
+                dst_id = t.get('dest_id')
+                dst_display = t.get('dest_title') or str(dst_id)
+                dst_th = f" (Topic: {t['dest_thread']})" if t.get('dest_thread') else ""
+                text += f"      • {html.escape(str(dst_display))}{dst_th} (<code>{dst_id}</code>)\n"
+            text += (
+                "   📊 <b>Copied Stats</b>\n"
+                f"      📅 Today Copied: <code>{today_c}</code>  |  🗓️ Weekly Copied: <code>{week_c}</code>\n"
+                f"      📆 Monthly Copied: <code>{month_c}</code>  |  ♾️ Lifetime Copied: <code>{life_c}</code>\n\n"
+            )
 
-    text += "<i>Routes are ordered oldest → newest; the latest watcher is on the last page.</i>\n"
+        text += "<i>Routes are ordered oldest → newest; the latest watcher is on the last page.</i>\n"
+        return text, page_num, total_pages, start_idx, page_items
+
+    # Start at 4 watchers/page; if any page would exceed Telegram's message limit, step down to 3 (then 2, 1).
+    chosen_size = PAGE_SIZE_WATCHERS
+    chosen_data = None
+    for candidate in range(PAGE_SIZE_WATCHERS, 0, -1):
+        pages = max(1, math.ceil(total / candidate))
+        fits = True
+        for pno in range(pages):
+            rendered, _, _, _, _ = _render(candidate, pno)
+            if len(rendered) > WATCHERS_TEXT_LIMIT:
+                fits = False
+                break
+        if fits:
+            chosen_size = candidate
+            chosen_data = _render(candidate, page)
+            break
+        if candidate == 1:
+            chosen_size = 1
+            chosen_data = _render(1, page)
+    if chosen_data is None:
+        chosen_size = PAGE_SIZE_WATCHERS
+        chosen_data = _render(chosen_size, page)
+
+    text, page, total_pages, start_idx, page_items = chosen_data
 
     full_markup = []
+    for rel_idx in range(len(page_items)):
+        abs_idx = start_idx + rel_idx
+        full_markup.append([
+            InlineKeyboardButton(f"⏱ Time #{abs_idx + 1}", callback_data=f"watchers_edit:timing:{page}:{abs_idx}:{admin_flag}"),
+            InlineKeyboardButton(f"🛰 Source #{abs_idx + 1}", callback_data=f"watchers_edit:source:{page}:{abs_idx}:{admin_flag}"),
+            InlineKeyboardButton(f"🎯 Dest #{abs_idx + 1}", callback_data=f"watchers_edit:dest:{page}:{abs_idx}:{admin_flag}"),
+        ])
+
     if total_pages > 1:
-        admin_flag = 1 if is_admin_view else 0
         prev_page = page - 1 if page > 0 else total_pages - 1
         next_page = page + 1 if page < total_pages - 1 else 0
         nav_row = [InlineKeyboardButton("⬅️ Prev", callback_data=f"watchers_pg:{prev_page}:{admin_flag}")]
@@ -3493,7 +3651,7 @@ async def view_watchers_callback(client: Client, query: CallbackQuery):
             parse_mode=enums.ParseMode.HTML
         )
 
-    text, markup = build_watchers_page_ui(user_watchers, page=0, is_admin_view=False)
+    text, markup = await build_watchers_page_ui(user_watchers, page=0, is_admin_view=False)
     await query.message.edit_text(text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
 
 @app.on_callback_query(filters.regex(r"^watchers_pg:(\d+)(?::(\d+))?$"))
@@ -3524,13 +3682,272 @@ async def watchers_page_callback(client: Client, query: CallbackQuery):
         )
         return await query.message.edit_text(empty_text, reply_markup=empty_kb, parse_mode=enums.ParseMode.HTML)
 
-    text, markup = build_watchers_page_ui(user_watchers, page=page, is_admin_view=is_admin_flag)
+    text, markup = await build_watchers_page_ui(user_watchers, page=page, is_admin_view=is_admin_flag)
     try:
         await query.message.edit_text(text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
     except Exception as e:
         if "MESSAGE_NOT_MODIFIED" not in str(e):
             logger.error(f"Error in watchers_page_callback: {e}")
     await query.answer()
+
+@app.on_callback_query(filters.regex(r"^watchers_edit:(timing|source|dest):(\d+):(\d+):(\d+)$"))
+async def watcher_edit_action_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied", show_alert=True)
+    try:
+        action = query.matches[0].group(1)
+        page = int(query.matches[0].group(2))
+        abs_idx = int(query.matches[0].group(3))
+        admin_flag = int(query.matches[0].group(4))
+    except Exception:
+        return await query.answer("⚠️ Invalid watcher action.", show_alert=True)
+
+    show_all = bool(admin_flag) and is_admin(user_id)
+    user_watchers = await db.get_user_watchers(user_id, show_all=show_all)
+    if not (0 <= abs_idx < len(user_watchers)):
+        return await query.answer("⚠️ Watcher not found. Reopen /watchers.", show_alert=True)
+
+    w = user_watchers[abs_idx]
+    owner_id = int(w.get("user_id") or user_id)
+    src_id = w.get("source_id")
+    src_thread = w.get("source_thread")
+    src_title = w.get("source_title") or str(src_id)
+
+    if action == "dest":
+        targets = _watcher_targets_list(w)
+        if not targets:
+            return await query.answer("No destination to change on this watcher.", show_alert=True)
+        buttons = []
+        for t_i, t in enumerate(targets):
+            dtitle = str(t.get('dest_title') or t.get('dest_id'))[:28]
+            buttons.append([InlineKeyboardButton(f"🎯 #{t_i + 1} {dtitle}", callback_data=f"watchers_destedit:{page}:{abs_idx}:{t_i}:{admin_flag}")])
+        buttons.append([InlineKeyboardButton("🔙 Back to Watchers", callback_data=f"watchers_pg:{page}:{admin_flag}")])
+        buttons.append([InlineKeyboardButton("❌ Cancel", callback_data="watchers_edit_cancel")])
+        try:
+            await query.message.edit_text(
+                f"🎯 <b>Change Destination Channel</b>\n\n"
+                f"📥 Source: <b>{html.escape(str(src_title))}</b> (<code>{src_id}</code>)\n\n"
+                "Choose the destination you want to replace:",
+                reply_markup=InlineKeyboardMarkup(buttons),
+                parse_mode=enums.ParseMode.HTML
+            )
+        except Exception:
+            pass
+        return await query.answer()
+
+    if action == "timing":
+        prompt = (
+            "⏱ <b>Change Forward Timing</b>\n\n"
+            f"📥 Source: <b>{html.escape(str(src_title))}</b> (<code>{src_id}</code>)\n"
+            f"⏱ Current Delay: <b>{w.get('delay', 0)}s</b>\n\n"
+            "Send the new delay in <b>seconds</b> (0–3600).\n"
+            "<i>Example: 5</i>"
+        )
+    else:
+        prompt = (
+            "🛰 <b>Change Source Channel</b>\n\n"
+            f"📥 Current Source: <b>{html.escape(str(src_title))}</b> (<code>{src_id}</code>)\n\n"
+            "Send the new source channel reference:\n"
+            "<code>-1001234567890</code> • <code>-1001234567890/45</code>\n"
+            "<code>https://t.me/c/1234567890/45</code> • <code>@username</code>"
+        )
+
+    PENDING_WATCHER_EDIT[user_id] = {
+        "action": action,
+        "owner_id": owner_id,
+        "source_id": src_id,
+        "source_thread": src_thread,
+        "page": page,
+        "admin": admin_flag,
+    }
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="watchers_edit_cancel")]])
+    try:
+        await query.message.edit_text(prompt, reply_markup=kb, parse_mode=enums.ParseMode.HTML)
+    except Exception:
+        pass
+    await query.answer()
+
+
+@app.on_callback_query(filters.regex(r"^watchers_destedit:(\d+):(\d+):(\d+):(\d+)$"))
+async def watcher_dest_edit_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied", show_alert=True)
+    try:
+        page = int(query.matches[0].group(1))
+        abs_idx = int(query.matches[0].group(2))
+        target_idx = int(query.matches[0].group(3))
+        admin_flag = int(query.matches[0].group(4))
+    except Exception:
+        return await query.answer("⚠️ Invalid destination action.", show_alert=True)
+
+    show_all = bool(admin_flag) and is_admin(user_id)
+    user_watchers = await db.get_user_watchers(user_id, show_all=show_all)
+    if not (0 <= abs_idx < len(user_watchers)):
+        return await query.answer("⚠️ Watcher not found. Reopen /watchers.", show_alert=True)
+    w = user_watchers[abs_idx]
+    targets = _watcher_targets_list(w)
+    if not (0 <= target_idx < len(targets)):
+        return await query.answer("⚠️ Destination not found. Reopen /watchers.", show_alert=True)
+    t = targets[target_idx]
+    owner_id = int(w.get("user_id") or user_id)
+    PENDING_WATCHER_EDIT[user_id] = {
+        "action": "dest",
+        "owner_id": owner_id,
+        "source_id": w.get("source_id"),
+        "source_thread": w.get("source_thread"),
+        "target_idx": target_idx,
+        "page": page,
+        "admin": admin_flag,
+    }
+    prompt = (
+        "🎯 <b>Change Destination Channel</b>\n\n"
+        f"📥 Source: <b>{html.escape(str(w.get('source_title') or w.get('source_id')))}</b> (<code>{w.get('source_id')}</code>)\n"
+        f"🎯 Current Destination #{target_idx + 1}: <b>{html.escape(str(t.get('dest_title') or t.get('dest_id')))}</b> (<code>{t.get('dest_id')}</code>)\n\n"
+        "Send the new destination channel reference:\n"
+        "<code>-1001234567890</code> • <code>-1001234567890/45</code>\n"
+        "<code>https://t.me/c/1234567890/45</code> • <code>@username</code>"
+    )
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="watchers_edit_cancel")]])
+    try:
+        await query.message.edit_text(prompt, reply_markup=kb, parse_mode=enums.ParseMode.HTML)
+    except Exception:
+        pass
+    await query.answer()
+
+
+@app.on_callback_query(filters.regex(r"^watchers_edit_cancel$"))
+async def watcher_edit_cancel_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id
+    pending = PENDING_WATCHER_EDIT.pop(user_id, None) or {}
+    page = int(pending.get("page") or 0)
+    admin_flag = int(pending.get("admin") or 0)
+    await query.answer("Watcher edit cancelled.")
+    try:
+        await query.message.edit_text(
+            "❌ <b>Watcher edit cancelled.</b>",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📊 View Watchers", callback_data=f"watchers_pg:{page}:{admin_flag}")],
+                [InlineKeyboardButton("❌ Close", callback_data="close_menu")]
+            ]),
+            parse_mode=enums.ParseMode.HTML
+        )
+    except Exception:
+        pass
+
+
+async def handle_watcher_edit_input(client: Client, message: Message, pending: dict):
+    user_id = message.from_user.id if message.from_user else 0
+    if not pending:
+        return
+    raw = (message.text or message.caption or "").strip()
+    action = pending.get("action")
+    owner_id = int(pending.get("owner_id") or user_id)
+    source_id = pending.get("source_id")
+    source_thread = pending.get("source_thread")
+    page = int(pending.get("page") or 0)
+    admin_flag = int(pending.get("admin") or 0)
+    back_kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📊 View Watchers", callback_data=f"watchers_pg:{page}:{admin_flag}")],
+        [InlineKeyboardButton("❌ Close", callback_data="close_menu")]
+    ])
+
+    if action == "timing":
+        if not re.fullmatch(r"\d{1,4}", raw or "") or int(raw) > 3600:
+            return await message.reply(
+                "⚠️ <b>Invalid delay.</b> Send a whole number of seconds between <code>0</code> and <code>3600</code>.\n"
+                "<i>Example: 5</i>",
+                quote=True
+            )
+        delay_val = int(raw)
+        ok = await db.update_watcher_delay(owner_id, source_id, source_thread, delay_val)
+        if not ok:
+            return await message.reply("❌ Could not update timing — watcher was not found in memory.", quote=True)
+        return await message.reply(
+            "✅ <b>Forward Timing Updated To Memory!</b>\n\n"
+            f"📥 Source: <code>{source_id}</code>\n"
+            f"⏱ New Delay: <b>{delay_val}s</b>\n\n"
+            "💡 <i>New messages from this watcher will use the new timing immediately.</i>",
+            reply_markup=back_kb,
+            quote=True
+        )
+
+    if action in ("source", "dest"):
+        ref = parse_channel_reference(raw, short_private_topic=True)
+        if ref.get("error") or not ref.get("chat_id"):
+            return await message.reply(
+                f"❌ <b>Invalid Channel Reference</b>\n{html.escape(str(ref.get('error') or 'Invalid reference'))}\n\n"
+                "Use <code>-1001234567890</code>, <code>-1001234567890/45</code>, a t.me link or <code>@username</code>.",
+                quote=True
+            )
+        ref_kind = ref.get("kind")
+        new_chat_id = ref.get("chat_id")
+        new_thread_id = ref.get("thread_id")
+        resolved_title = None
+        is_forum = False
+
+        if ref_kind == "invite":
+            new_chat_id, resolved_title, is_forum, inv_err = await resolve_invite_reference(client, user_id, new_chat_id)
+            if inv_err or not new_chat_id:
+                return await message.reply(
+                    f"❌ <b>Could not resolve invite link:</b> <code>{html.escape(str(inv_err or 'unknown error'))}</code>",
+                    quote=True
+                )
+        else:
+            canonical_id, resolved_title, is_forum, resolve_err = await resolve_telegram_chat_title(
+                client, user_id, new_chat_id, require_channel=True
+            )
+            if ref_kind in ("username", "public_link") and not resolved_title:
+                return await message.reply(
+                    f"❌ <b>Channel Not Found on Telegram</b>\n\n"
+                    f"Could not resolve <code>{html.escape(str(ref.get('chat_id')))}</code>.\n"
+                    "Check the @username, or use the numeric channel ID / t.me link.",
+                    quote=True
+                )
+            if canonical_id:
+                new_chat_id = canonical_id
+
+        if resolved_title and not is_forum:
+            new_thread_id = None
+        new_title = ref.get("custom_title") or resolved_title or f"Chat {new_chat_id}"
+
+        if action == "source":
+            if int(new_chat_id) == int(source_id) and (new_thread_id or None) == (source_thread or None):
+                return await message.reply("⚠️ This is already the current source channel.", quote=True)
+            ok = await db.update_watcher_source(
+                owner_id, source_id, source_thread, new_chat_id, new_thread_id, new_title
+            )
+            if not ok:
+                return await message.reply(
+                    "❌ <b>Could not change source.</b>\n"
+                    "A watcher for that source may already exist, or the watcher was removed.",
+                    quote=True
+                )
+            return await message.reply(
+                "✅ <b>Watcher Source Updated To Memory!</b>\n\n"
+                f"🛰 New Source: <b>{html.escape(str(new_title))}</b> (<code>{new_chat_id}</code>)"
+                + (f"\n📌 Topic ID: <code>{new_thread_id}</code>" if new_thread_id else "")
+                + "\n\n💡 <i>The watcher will now monitor this source channel.</i>",
+                reply_markup=back_kb,
+                quote=True
+            )
+
+        target_idx = int(pending.get("target_idx") or 0)
+        ok = await db.update_watcher_target(
+            owner_id, source_id, source_thread, target_idx, new_chat_id, new_thread_id, new_title
+        )
+        if not ok:
+            return await message.reply("❌ Could not change destination — watcher or target not found in memory.", quote=True)
+        return await message.reply(
+            "✅ <b>Watcher Destination Updated To Memory!</b>\n\n"
+            f"🎯 New Destination #{target_idx + 1}: <b>{html.escape(str(new_title))}</b> (<code>{new_chat_id}</code>)"
+            + (f"\n📌 Topic ID: <code>{new_thread_id}</code>" if new_thread_id else "")
+            + "\n\n💡 <i>New forwards from this watcher will use the new destination.</i>",
+            reply_markup=back_kb,
+            quote=True
+        )
+
 
 @app.on_callback_query(filters.regex(r"^watchers_import_(src|dst)$"))
 async def watchers_import_callback(client: Client, query: CallbackQuery):
@@ -5848,7 +6265,7 @@ async def list_watchers(client, message):
                 quote=True
             )
 
-        text, markup = build_watchers_page_ui(user_watchers, page=0, is_admin_view=show_all)
+        text, markup = await build_watchers_page_ui(user_watchers, page=0, is_admin_view=show_all)
         await message.reply(text, reply_markup=markup, quote=True)
     except Exception as e:
         logger.error(f"Error in list_watchers: {e}", exc_info=True)
@@ -5934,6 +6351,14 @@ async def save(client: Client, message: Message):
         pending_role = PENDING_ROLE_ACTION.pop(user_id, None)
         if pending_role:
             await handle_role_prompt_input(client, message, pending_role)
+            return
+    if user_id in PENDING_REPLACE_WIZARD:
+        await handle_replace_wizard_input(client, message)
+        return
+    if user_id in PENDING_WATCHER_EDIT:
+        pending_watcher = PENDING_WATCHER_EDIT.pop(user_id, None)
+        if pending_watcher:
+            await handle_watcher_edit_input(client, message, pending_watcher)
             return
     if user_id in PENDING_ADD_CHANNEL:
         pending_val = PENDING_ADD_CHANNEL.pop(user_id, None)
@@ -9239,6 +9664,186 @@ WATCHER_LOCKS = {}
 # --- FEATURE 1: CUSTOM RE-BRANDING & REPLACEMENT ENGINE (/replace) ---
 # ==============================================================================
 
+def _replace_mode_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🗑 Remove", callback_data="repwiz:mode:remove"),
+         InlineKeyboardButton("♻️ Replace", callback_data="repwiz:mode:replace")],
+        [InlineKeyboardButton("❌ Cancel", callback_data="repwiz_cancel")]
+    ])
+
+
+async def build_replacements_panel(user_id: int, page: int = 0, back_callback: str = "close_menu", back_label: str = "❌ Close"):
+    rules = await db.get_replacements(user_id)
+    if not rules:
+        text = (
+            "🏷️ <b>Custom Word &amp; Link Re-Branding Engine</b>\n\n"
+            "You have no caption renaming rules saved yet.\n\n"
+            "<b>Add a rule:</b>\n"
+            "• Tap <b>➕ Add Renaming Rule</b> below\n"
+            "• Or send <code>/addreplace</code> for the step-by-step wizard\n"
+            "• Or use <code>/replace &lt;old&gt; -&gt; &lt;new&gt;</code>\n\n"
+            "💡 <i>Every forwarded/downloaded caption is automatically re-branded.</i>"
+        )
+        buttons = [
+            [InlineKeyboardButton("➕ Add Renaming Rule", callback_data="repwiz_start")],
+            [InlineKeyboardButton(back_label, callback_data=back_callback)]
+        ]
+        if back_callback != "close_menu":
+            buttons.append([InlineKeyboardButton("❌ Close", callback_data="close_menu")])
+        return text, InlineKeyboardMarkup(buttons)
+
+    per_page = 6
+    total_pages = max(1, math.ceil(len(rules) / per_page))
+    page = max(0, min(int(page or 0), total_pages - 1))
+    start_idx = page * per_page
+    page_rules = rules[start_idx:start_idx + per_page]
+
+    text = (
+        "🏷️ <b>Your Active Caption Renaming Rules:</b>\n"
+        f"📊 Total Rules: <code>{len(rules)}</code> • Page <code>{page + 1}/{total_pages}</code>\n"
+        "─────────────────────────\n\n"
+    )
+    buttons = []
+    for local_i, r in enumerate(page_rules):
+        idx = start_idx + local_i
+        f_s = r.get("find", "")
+        r_s = r.get("replace", "")
+        shown_replace = html.escape(r_s) if r_s else "<i>(remove text)</i>"
+        text += f"<b>{idx + 1}.</b> <code>{html.escape(f_s)}</code> ➜ <code>{shown_replace}</code>\n"
+        buttons.append([
+            InlineKeyboardButton(f"✏️ Edit #{idx + 1}", callback_data=f"edit_rep:{idx}"),
+            InlineKeyboardButton(f"🗑️ Delete #{idx + 1}", callback_data=f"del_rep:{idx}")
+        ])
+
+    if total_pages > 1:
+        nav_row = [InlineKeyboardButton("⬅️ Prev", callback_data=f"rep_page:{(page - 1) % total_pages}")]
+        for p in range(total_pages):
+            nav_row.append(InlineKeyboardButton(f"• {p + 1} •" if p == page else str(p + 1), callback_data=f"rep_page:{p}"))
+        nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"rep_page:{(page + 1) % total_pages}"))
+        buttons.append(nav_row)
+
+    text += "\n─────────────────────────\n"
+    text += "💡 <i>Add wizard:</i> <code>/addreplace</code>\n"
+    text += "💡 <i>Direct add:</i> <code>/replace &lt;old&gt; -&gt; &lt;new&gt;</code>"
+    buttons.append([InlineKeyboardButton("➕ Add Renaming Rule", callback_data="repwiz_start")])
+    buttons.append([InlineKeyboardButton("🗑 Clear All Rules", callback_data="clear_all_rep")])
+    buttons.append([InlineKeyboardButton(back_label, callback_data=back_callback)])
+    if back_callback != "close_menu":
+        buttons.append([InlineKeyboardButton("❌ Close", callback_data="close_menu")])
+    return text, InlineKeyboardMarkup(buttons)
+
+
+async def handle_replace_wizard_input(client: Client, message: Message):
+    user_id = message.from_user.id if message.from_user else 0
+    state = PENDING_REPLACE_WIZARD.get(user_id)
+    if not state:
+        return
+    raw = (message.text or message.caption or "").strip()
+    if not raw:
+        return await message.reply("⚠️ Text cannot be empty. Please send the word/text again.", quote=True)
+    action = state.get("action")
+
+    if action == "add_find":
+        state.update({"action": "add_mode", "find": raw})
+        return await message.reply(
+            "🔍 <b>Text selected for caption rule:</b>\n"
+            f"<code>{html.escape(raw)}</code>\n\n"
+            "What should the bot do with this text in captions?",
+            reply_markup=_replace_mode_kb(),
+            quote=True
+        )
+
+    if action == "add_replace":
+        find_text = state.get("find", "")
+        await db.add_replacement(user_id, find_text, raw)
+        USER_REPLACEMENTS[int(user_id)] = await db.get_replacements(user_id)
+        PENDING_REPLACE_WIZARD.pop(user_id, None)
+        return await message.reply(
+            "✅ <b>Updated to Memory!</b>\n\n"
+            f"🔍 <b>Find:</b> <code>{html.escape(find_text)}</code>\n"
+            f"♻️ <b>Replace With:</b> <code>{html.escape(raw)}</code>\n\n"
+            "💡 <i>This caption renaming rule is now active.</i>",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📋 View & Edit Rules", callback_data="rep_page:0")],
+                [InlineKeyboardButton("❌ Close", callback_data="close_menu")]
+            ]),
+            quote=True
+        )
+
+    if action == "edit_find":
+        old_find = state.get("old_find", "")
+        old_replace = state.get("old_replace", "")
+        await db.delete_replacement(user_id, old_find)
+        await db.add_replacement(user_id, raw, old_replace)
+        USER_REPLACEMENTS[int(user_id)] = await db.get_replacements(user_id)
+        PENDING_REPLACE_WIZARD.pop(user_id, None)
+        return await message.reply(
+            "✅ <b>Updated to Memory!</b>\n\n"
+            f"🔍 <b>New Find Text:</b> <code>{html.escape(raw)}</code>\n"
+            f"♻️ <b>Replacement:</b> <code>{html.escape(old_replace) if old_replace else '(remove text)'}</code>",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📋 View & Edit Rules", callback_data="rep_page:0")],
+                [InlineKeyboardButton("❌ Close", callback_data="close_menu")]
+            ]),
+            quote=True
+        )
+
+    if action == "edit_replace":
+        find_text = state.get("find", "")
+        if raw == "-":
+            await db.delete_replacement(user_id, find_text)
+            USER_REPLACEMENTS[int(user_id)] = await db.get_replacements(user_id)
+            PENDING_REPLACE_WIZARD.pop(user_id, None)
+            return await message.reply(
+                "✅ <b>Updated to Memory!</b>\n\n"
+                f"🗑 <b>Rule removed:</b> <code>{html.escape(find_text)}</code>",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📋 View & Edit Rules", callback_data="rep_page:0")],
+                    [InlineKeyboardButton("❌ Close", callback_data="close_menu")]
+                ]),
+                quote=True
+            )
+        await db.add_replacement(user_id, find_text, raw)
+        USER_REPLACEMENTS[int(user_id)] = await db.get_replacements(user_id)
+        PENDING_REPLACE_WIZARD.pop(user_id, None)
+        return await message.reply(
+            "✅ <b>Updated to Memory!</b>\n\n"
+            f"🔍 <b>Find:</b> <code>{html.escape(find_text)}</code>\n"
+            f"♻️ <b>New Replacement:</b> <code>{html.escape(raw)}</code>",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📋 View & Edit Rules", callback_data="rep_page:0")],
+                [InlineKeyboardButton("❌ Close", callback_data="close_menu")]
+            ]),
+            quote=True
+        )
+
+
+@app.on_message(filters.command(["addreplace", "addrename", "addrule", "replacewizard"]) & filters.private & ~filters.bot)
+async def add_replace_command(client: Client, message: Message):
+    user_id = message.from_user.id
+    if not is_authorized(user_id):
+        return await message.reply("⛔ Access Denied: You are not authorized.", quote=True)
+    args = message.text.split(maxsplit=1) if message.text else []
+    if len(args) > 1 and args[1].strip():
+        find_text = args[1].strip()
+        PENDING_REPLACE_WIZARD[int(user_id)] = {"action": "add_mode", "find": find_text}
+        return await message.reply(
+            "🔍 <b>Text selected for caption rule:</b>\n"
+            f"<code>{html.escape(find_text)}</code>\n\n"
+            "What should the bot do with this text in captions?",
+            reply_markup=_replace_mode_kb(),
+            quote=True
+        )
+    PENDING_REPLACE_WIZARD[int(user_id)] = {"action": "add_find"}
+    await message.reply(
+        "✏️ <b>Add Caption Renaming Rule</b>\n\n"
+        "Send the word/text you want to <b>remove</b> or <b>replace</b> in captions.\n"
+        "<i>Example:</i> <code>OLAMOVESXYZ@STR</code>",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="repwiz_cancel")]]),
+        quote=True
+    )
+
+
 @app.on_message(filters.command(["replace", "rebrand", "replacements"]) & filters.private & ~filters.bot)
 async def replace_command(client: Client, message: Message):
     user_id = message.from_user.id
@@ -9253,7 +9858,7 @@ async def replace_command(client: Client, message: Message):
             if s in raw_text:
                 sep = s
                 break
-        
+
         if not sep:
             return await message.reply(
                 "⚠️ <b>Invalid Syntax!</b>\n\n"
@@ -9261,7 +9866,8 @@ async def replace_command(client: Client, message: Message):
                 "<b>Examples:</b>\n"
                 "• <code>/replace @OldChannel -> @NewChannel</code>\n"
                 "• <code>/replace https://t.me/old -> https://t.me/new</code>\n"
-                "• <code>/replace [OldBranding] -> [MyBranding]</code>",
+                "• <code>/replace [OldBranding] -> [MyBranding]</code>\n\n"
+                "💡 <i>Or use the guided wizard:</i> <code>/addreplace</code>",
                 quote=True
             )
 
@@ -9285,40 +9891,180 @@ async def replace_command(client: Client, message: Message):
 
     rules = await db.get_replacements(user_id)
     USER_REPLACEMENTS[int(user_id)] = rules
-    
-    if not rules:
-        return await message.reply(
-            "🏷️ <b>Custom Word & Link Re-Branding Engine</b>\n\n"
-            "You have no replacement rules saved yet.\n\n"
-            "<b>How to add rules:</b>\n"
-            "• <code>/replace @OldChannel -> @MyChannel</code>\n"
-            "• <code>/replace https://t.me/spam -> https://t.me/mychannel</code>\n"
-            "• <code>/replace [OldName] -> [MyBranding]</code>\n\n"
-            "💡 <i>Every post forwarded via Watchers or Downloaded will be automatically re-branded!</i>",
-            quote=True
+    text, markup = await build_replacements_panel(user_id, page=0)
+    await message.reply(text, reply_markup=markup, quote=True)
+
+
+@app.on_callback_query(filters.regex(r"^repwiz_start$"))
+async def repwiz_start_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
+    PENDING_REPLACE_WIZARD[int(user_id)] = {"action": "add_find"}
+    try:
+        await query.message.edit_text(
+            "✏️ <b>Add Caption Renaming Rule</b>\n\n"
+            "Send the word/text you want to <b>remove</b> or <b>replace</b> in captions.\n"
+            "<i>Example:</i> <code>OLAMOVESXYZ@STR</code>",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="repwiz_cancel")]]),
+            parse_mode=enums.ParseMode.HTML
         )
+    except Exception:
+        pass
+    await query.answer()
 
+
+@app.on_callback_query(filters.regex(r"^repwiz:mode:(remove|replace)$"))
+async def repwiz_mode_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
+    mode = query.matches[0].group(1)
+    state = PENDING_REPLACE_WIZARD.get(int(user_id))
+    if not state or not state.get("find"):
+        return await query.answer("⚠️ Wizard expired. Use /addreplace to start again.", show_alert=True)
+    find_text = state["find"]
+    if mode == "remove":
+        await db.add_replacement(user_id, find_text, "")
+        USER_REPLACEMENTS[int(user_id)] = await db.get_replacements(user_id)
+        PENDING_REPLACE_WIZARD.pop(int(user_id), None)
+        try:
+            await query.message.edit_text(
+                "✅ <b>Updated to Memory!</b>\n\n"
+                f"🗑 <b>Removed Text:</b> <code>{html.escape(find_text)}</code>\n\n"
+                "💡 <i>This text will now be stripped from captions.</i>",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📋 View & Edit Rules", callback_data="rep_page:0")],
+                    [InlineKeyboardButton("❌ Close", callback_data="close_menu")]
+                ]),
+                parse_mode=enums.ParseMode.HTML
+            )
+        except Exception:
+            pass
+        return await query.answer("Updated to memory!")
+    state["action"] = "add_replace"
+    try:
+        await query.message.edit_text(
+            "♻️ <b>Send the replacement word/text</b>\n\n"
+            f"🔍 <b>Find:</b> <code>{html.escape(find_text)}</code>\n\n"
+            "Send what should replace it in captions.\n"
+            "<i>Example:</i> <code>Lucifer Database</code>",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="repwiz_cancel")]]),
+            parse_mode=enums.ParseMode.HTML
+        )
+    except Exception:
+        pass
+    await query.answer()
+
+
+@app.on_callback_query(filters.regex(r"^repwiz_cancel$"))
+async def repwiz_cancel_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id
+    PENDING_REPLACE_WIZARD.pop(int(user_id), None)
+    try:
+        await query.message.edit_text(
+            "❌ <b>Caption rule wizard cancelled.</b>",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🏷️ Open Renaming Rules", callback_data="rep_page:0")],
+                [InlineKeyboardButton("❌ Close", callback_data="close_menu")]
+            ]),
+            parse_mode=enums.ParseMode.HTML
+        )
+    except Exception:
+        pass
+    await query.answer("Cancelled")
+
+
+@app.on_callback_query(filters.regex(r"^rep_page:(\d+)$"))
+async def rep_page_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
+    page = int(query.matches[0].group(1))
+    text, markup = await build_replacements_panel(user_id, page=page)
+    try:
+        await query.message.edit_text(text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+    except Exception:
+        pass
+    await query.answer()
+
+
+@app.on_callback_query(filters.regex(r"^edit_rep:(\d+)$"))
+async def edit_rep_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
+    idx = int(query.matches[0].group(1))
+    rules = await db.get_replacements(user_id)
+    if not (0 <= idx < len(rules)):
+        return await query.answer("Rule not found.", show_alert=True)
+    r = rules[idx]
+    f_s = r.get("find", "")
+    r_s = r.get("replace", "")
+    shown_replace = html.escape(r_s) if r_s else "(remove text)"
     text = (
-        "🏷️ <b>Your Active Re-Branding Rules:</b>\n"
-        f"📊 Total Rules: <code>{len(rules)}</code>\n"
-        "─────────────────────────\n\n"
+        f"✏️ <b>Edit Caption Renaming Rule #{idx + 1}</b>\n\n"
+        f"🔍 <b>Find:</b> <code>{html.escape(f_s)}</code>\n"
+        f"♻️ <b>Replace:</b> <code>{shown_replace}</code>\n\n"
+        "Which word do you want to edit?"
     )
-    buttons = []
-    for idx, r in enumerate(rules, 1):
-        f_s = r.get("find", "")
-        r_s = r.get("replace", "")
-        text += f"<b>{idx}.</b> <code>{html.escape(f_s)}</code> ➜ <code>{html.escape(r_s)}</code>\n"
-        if idx <= 6:
-            buttons.append([InlineKeyboardButton(f"🗑️ Delete #{idx} ({f_s[:15]})", callback_data=f"del_rep:{idx-1}")])
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✏️ Edit Find Text", callback_data=f"edit_rep_field:find:{idx}"),
+         InlineKeyboardButton("✏️ Edit Replacement", callback_data=f"edit_rep_field:replace:{idx}")],
+        [InlineKeyboardButton("🔙 Back to Rules", callback_data=f"rep_page:{idx // 6}"),
+         InlineKeyboardButton("🗑️ Delete Rule", callback_data=f"del_rep:{idx}")]
+    ])
+    try:
+        await query.message.edit_text(text, reply_markup=kb, parse_mode=enums.ParseMode.HTML)
+    except Exception:
+        pass
+    await query.answer()
 
-    text += "\n─────────────────────────\n"
-    text += "💡 <i>To add:</i> <code>/replace &lt;old&gt; -> &lt;new&gt;</code>\n"
-    text += "🗑 <i>To clear all:</i> <code>/clearreplace</code>"
 
-    buttons.append([InlineKeyboardButton("🗑 Clear All Rules", callback_data="clear_all_rep")])
-    buttons.append([InlineKeyboardButton("❌ Close", callback_data="close_menu")])
+@app.on_callback_query(filters.regex(r"^edit_rep_field:(find|replace):(\d+)$"))
+async def edit_rep_field_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
+    field = query.matches[0].group(1)
+    idx = int(query.matches[0].group(2))
+    rules = await db.get_replacements(user_id)
+    if not (0 <= idx < len(rules)):
+        return await query.answer("Rule not found.", show_alert=True)
+    r = rules[idx]
+    if field == "find":
+        PENDING_REPLACE_WIZARD[int(user_id)] = {
+            "action": "edit_find",
+            "old_find": r.get("find", ""),
+            "old_replace": r.get("replace", "")
+        }
+        prompt = (
+            "✏️ <b>Edit Find Text</b>\n\n"
+            f"Current: <code>{html.escape(r.get('find', ''))}</code>\n\n"
+            "Send the new word/text to find in captions."
+        )
+    else:
+        PENDING_REPLACE_WIZARD[int(user_id)] = {
+            "action": "edit_replace",
+            "find": r.get("find", "")
+        }
+        prompt = (
+            "✏️ <b>Edit Replacement Text</b>\n\n"
+            f"For: <code>{html.escape(r.get('find', ''))}</code>\n"
+            f"Current replacement: <code>{html.escape(r.get('replace', ''))}</code>\n\n"
+            "Send the new replacement word/text.\n"
+            "<i>Send</i> <code>-</code> <i>to remove this rule instead.</i>"
+        )
+    try:
+        await query.message.edit_text(
+            prompt,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="repwiz_cancel")]]),
+            parse_mode=enums.ParseMode.HTML
+        )
+    except Exception:
+        pass
+    await query.answer()
 
-    await message.reply(text, reply_markup=InlineKeyboardMarkup(buttons), quote=True)
 
 @app.on_message(filters.command(["clearreplace", "clearreplacements"]) & filters.private & ~filters.bot)
 async def clear_replace_command(client: Client, message: Message):
@@ -9341,24 +10087,16 @@ async def del_rep_callback(client: Client, query: CallbackQuery):
         target_rule = rules[idx]
         await db.delete_replacement(user_id, target_rule["find"])
         USER_REPLACEMENTS[int(user_id)] = await db.get_replacements(user_id)
-        await query.answer(f"🗑️ Deleted #{idx+1}", show_alert=True)
+        await query.answer(f"🗑️ Deleted rule #{idx + 1}", show_alert=True)
     else:
         await query.answer("Rule already deleted.", show_alert=False)
-    
-    # Refresh menu
-    rules = await db.get_replacements(user_id)
-    if not rules:
-        return await query.message.edit_text("🏷️ <b>Re-Branding Engine:</b> All rules cleared! Use <code>/replace &lt;old&gt; -> &lt;new&gt;</code> to add.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Close", callback_data="close_menu")]]))
-    
-    text = f"🏷️ <b>Your Active Re-Branding Rules:</b>\n📊 Total Rules: <code>{len(rules)}</code>\n─────────────────────────\n\n"
-    buttons = []
-    for i, r in enumerate(rules, 1):
-        text += f"<b>{i}.</b> <code>{html.escape(r.get('find',''))}</code> ➜ <code>{html.escape(r.get('replace',''))}</code>\n"
-        if i <= 6:
-            buttons.append([InlineKeyboardButton(f"🗑️ Delete #{i}", callback_data=f"del_rep:{i-1}")])
-    buttons.append([InlineKeyboardButton("🗑 Clear All Rules", callback_data="clear_all_rep")])
-    buttons.append([InlineKeyboardButton("❌ Close", callback_data="close_menu")])
-    await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(buttons))
+
+    text, markup = await build_replacements_panel(user_id, page=idx // 6)
+    try:
+        await query.message.edit_text(text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+    except Exception:
+        pass
+
 
 @app.on_callback_query(filters.regex(r"^clear_all_rep$"))
 async def clear_all_rep_callback(client: Client, query: CallbackQuery):
@@ -9368,7 +10106,11 @@ async def clear_all_rep_callback(client: Client, query: CallbackQuery):
     await db.clear_replacements(user_id)
     USER_REPLACEMENTS[int(user_id)] = []
     await query.answer("All rules cleared!", show_alert=True)
-    await query.message.edit_text("🏷️ <b>Re-Branding Engine:</b> All rules cleared! Use <code>/replace &lt;old&gt; -> &lt;new&gt;</code> to add new rules.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Close", callback_data="close_menu")]]))
+    text, markup = await build_replacements_panel(user_id, page=0)
+    try:
+        await query.message.edit_text(text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+    except Exception:
+        pass
 
 
 # ==============================================================================
@@ -9725,18 +10467,14 @@ async def view_rebrand_callback(client: Client, query: CallbackQuery):
     user_id = query.from_user.id
     if not is_authorized(user_id):
         return await query.answer("⛔ Access Denied.", show_alert=True)
-    rules = await db.get_replacements(user_id)
-    if not rules:
-        return await query.answer("No rules yet! Use /replace <old> -> <new>", show_alert=True)
     await query.answer()
-    text = f"🏷️ <b>Your Active Re-Branding Rules:</b>\n📊 Total Rules: <code>{len(rules)}</code>\n─────────────────────────\n\n"
-    buttons = []
-    for i, r in enumerate(rules, 1):
-        text += f"<b>{i}.</b> <code>{html.escape(r.get('find',''))}</code> ➜ <code>{html.escape(r.get('replace',''))}</code>\n"
-        if i <= 5:
-            buttons.append([InlineKeyboardButton(f"🗑️ Delete #{i}", callback_data=f"del_rep:{i-1}")])
-    buttons.append([InlineKeyboardButton("🔙 Back to Dashboard", callback_data="refresh_stats_ui")])
-    await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(buttons))
+    text, markup = await build_replacements_panel(
+        user_id, page=0, back_callback="refresh_stats_ui", back_label="🔙 Back to Dashboard"
+    )
+    try:
+        await query.message.edit_text(text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+    except Exception:
+        pass
 
 
 # ==============================================================================
@@ -9836,7 +10574,7 @@ async def process_media_album(client, chat_id, media_group_id, watcher, targets)
                         top_msg_id=dest_thread
                     )
                     r = await app.invoke(req)
-                    await db.inc_forward_stats(owner_id, is_fast_copy=True, size_bytes=0)
+                    await db.inc_forward_stats(owner_id, is_fast_copy=True, size_bytes=0, source_id=chat_id)
                     fast_copy_success = True
                     continue
                 except Exception:
@@ -9856,7 +10594,7 @@ async def process_media_album(client, chat_id, media_group_id, watcher, targets)
                             top_msg_id=dest_thread
                         )
                         r = await owner_client.invoke(req)
-                        await db.inc_forward_stats(owner_id, is_fast_copy=True, size_bytes=0)
+                        await db.inc_forward_stats(owner_id, is_fast_copy=True, size_bytes=0, source_id=chat_id)
                         fast_copy_success = True
                         continue
                     except Exception:
@@ -9940,7 +10678,7 @@ async def process_media_album(client, chat_id, media_group_id, watcher, targets)
                             except Exception:
                                 pass
                     if sent:
-                        await db.inc_forward_stats(owner_id, is_fast_copy=False, size_bytes=total_album_bytes)
+                        await db.inc_forward_stats(owner_id, is_fast_copy=False, size_bytes=total_album_bytes, source_id=chat_id)
         except Exception as e:
             try: await app.send_message(owner_id, f"❌ **Album forward failed:** <code>{e}</code>")
             except Exception: pass
@@ -10035,6 +10773,7 @@ async def process_watcher_message(client, message):
                             disable_web_page_preview=True
                         )
                         sent = True
+                        await db.inc_forward_stats(owner_id, is_fast_copy=True, size_bytes=0, source_id=chat_id)
                     except Exception:
                         pass
                     if not sent:
@@ -10047,6 +10786,7 @@ async def process_watcher_message(client, message):
                                 parse_mode=enums.ParseMode.HTML,
                                 disable_web_page_preview=True
                             )
+                            await db.inc_forward_stats(owner_id, is_fast_copy=True, size_bytes=0, source_id=chat_id)
                         except Exception as e_text:
                             if "TOO_LONG" in str(e_text):
                                 clean_caption_short = re.sub(r'<[^>]+>', '', clean_caption)[:4000]
@@ -10111,17 +10851,20 @@ async def process_watcher_message(client, message):
                     try: 
                         await app.copy_message(chat_id=dest_id, from_chat_id=safe_source_id, message_id=message.id, reply_to_message_id=dest_thread, caption=clean_caption, parse_mode=enums.ParseMode.HTML, reply_markup=None)
                         success = True
+                        await db.inc_forward_stats(owner_id, is_fast_copy=True, size_bytes=media_file_size, source_id=chat_id)
                     except FloodWait as fw1:
                         await asyncio.sleep(fw1.value + 5)
                         try:
                             await app.copy_message(chat_id=dest_id, from_chat_id=safe_source_id, message_id=message.id, reply_to_message_id=dest_thread, caption=clean_caption, parse_mode=enums.ParseMode.HTML, reply_markup=None)
                             success = True
+                            await db.inc_forward_stats(owner_id, is_fast_copy=True, size_bytes=media_file_size, source_id=chat_id)
                         except Exception: pass
                     except Exception as e1:
                         try:
                             fallback_cap = prepare_caption_fallback(clean_caption, media_file_size)
                             await app.copy_message(chat_id=dest_id, from_chat_id=safe_source_id, message_id=message.id, reply_to_message_id=dest_thread, caption=fallback_cap, reply_markup=None)
                             success = True
+                            await db.inc_forward_stats(owner_id, is_fast_copy=True, size_bytes=media_file_size, source_id=chat_id)
                             continue
                         except Exception: pass
                         try:
@@ -10138,7 +10881,7 @@ async def process_watcher_message(client, message):
                             try:
                                 await client.copy_message(chat_id=dest_id, from_chat_id=chat_id, message_id=message.id, reply_to_message_id=dest_thread, caption=clean_caption, parse_mode=enums.ParseMode.HTML, reply_markup=None)
                                 success = True
-                                await db.inc_forward_stats(owner_id, is_fast_copy=True, size_bytes=media_file_size)
+                                await db.inc_forward_stats(owner_id, is_fast_copy=True, size_bytes=media_file_size, source_id=chat_id)
                                 continue
                             except Exception: pass
                         except Exception as e2:
@@ -10146,7 +10889,7 @@ async def process_watcher_message(client, message):
                                 fallback_cap = prepare_caption_fallback(clean_caption, media_file_size)
                                 await client.copy_message(chat_id=dest_id, from_chat_id=chat_id, message_id=message.id, reply_to_message_id=dest_thread, caption=fallback_cap, reply_markup=None)
                                 success = True
-                                await db.inc_forward_stats(owner_id, is_fast_copy=True, size_bytes=media_file_size)
+                                await db.inc_forward_stats(owner_id, is_fast_copy=True, size_bytes=media_file_size, source_id=chat_id)
                                 continue
                             except Exception: pass
 
@@ -10165,7 +10908,7 @@ async def process_watcher_message(client, message):
                                     )
                                 )
                                 success = True
-                                await db.inc_forward_stats(owner_id, is_fast_copy=True, size_bytes=media_file_size)
+                                await db.inc_forward_stats(owner_id, is_fast_copy=True, size_bytes=media_file_size, source_id=chat_id)
                                 if clean_caption and hasattr(r, "updates"):
                                     try:
                                         new_msg_id = None
@@ -10316,6 +11059,7 @@ async def register_bot_commands(bot_client: Client) -> bool:
             BotCommand("pixel", "✨ Bypass Pixeldrain Links"),
             BotCommand("cancel", "❌ Cancel Your Any Ongoing Task"),
             BotCommand("replace", "🏷️ Re-Brand Captions & Links"),
+            BotCommand("addreplace", "✏️ Add Caption Renaming Rule"),
             BotCommand("setthumb", "🖼️ Set Custom Media Thumbnail"),
             BotCommand("viewthumb", "👀 View Saved Thumbnail"),
             BotCommand("delthumb", "🗑️ Delete Custom Thumbnail"),

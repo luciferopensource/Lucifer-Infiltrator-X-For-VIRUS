@@ -375,7 +375,7 @@ Every configuration parameter is derived directly from the application source co
 | `/help` | — | All Users | `/help` | Displays complete operator manual, syntax guidelines, and examples. |
 | `/dl` | — | All Users | `/dl [Link]` *(or reply)* | Initiates single or batch file extraction and destination forwarding. |
 | `/watch` | — | Private Chat | `/watch [ID \| Link \| @username]` | Interactive wizard to configure a 24/7 autonomous channel watcher (numeric IDs like `-100...` supported directly). |
-| `/watchers` | `/list` | Private Chat | `/watchers` | Lists all active watchers (oldest → newest) with source, filters, formats, and targets. |
+| `/watchers` | `/list` | Private Chat | `/watchers` | Lists all active watchers (oldest → newest) with source, filters, formats, destinations, per-watcher copied stats and inline Time/Source/Dest edit buttons. |
 | `/removetarget`| `/remove_target` | Private Chat | `/removetarget <src> <dst>` | Removes a specific destination channel from an active watcher. |
 | `/removesource`| `/unwatch` | Private Chat | `/unwatch <source_id>` | Terminates an entire watcher pipeline for a given source channel. |
 | `/addsourcechannel` | `/addsource` | Private Chat | `/addsourcechannel [ID/Link]` | Registers and auto-names a source channel in persistent memory. |
@@ -398,7 +398,8 @@ Every configuration parameter is derived directly from the application source co
 | `/broadcast` | — | Admins Only | `/broadcast` *(reply)* | Broadcasts the replied message to all registered bot users with metrics. |
 | `/channelstats` | `/watchstats`, `/stats`, `/analytics` | All Users | `/channelstats` | Performance & Channel Intelligence Dashboard (Daily, Weekly, Monthly, Lifetime deliveries). |
 | `/channelhistory` | — | All Users | `/channelhistory` | Interactive separate channel history dossier with 1-page-per-channel navigation. |
-| `/replace` | `/rebrand`, `/replacements` | All Users | `/replace <old> -> <new>` | Re-branding engine to replace watermarks, links, and text patterns. |
+| `/replace` | `/rebrand`, `/replacements` | All Users | `/replace <old> -> <new>` | View, edit, delete or clear caption renaming rules (paginated panel). |
+| `/addreplace` | `/addrename`, `/addrule`, `/replacewizard` | All Users | `/addreplace` | Guided wizard: send the text to remove/replace → choose Remove or Replace → replacement word → saved to memory. |
 | `/setthumb` | `/setthumbnail` | All Users | `/setthumb` *(reply to photo)* | Sets custom thumbnail for all uploaded documents and video files. |
 | `/viewthumb` | `/mythumb` | All Users | `/viewthumb` | Views currently saved custom thumbnail. |
 | `/delthumb` | `/clearthumb` | All Users | `/delthumb` | Deletes saved custom thumbnail. |
@@ -456,9 +457,11 @@ Every configuration parameter is derived directly from the application source co
 * **Purpose:** Inspects all active channel watchers configured by the executing user.
 * **Syntax:** `/watchers` or `/list`
 * **Access:** Private chat only.
+* **Edit options:** each watcher row exposes inline `⏱ Time #N` (change forward delay 0–3600s), `🛰 Source #N` (change source channel/topic) and `🎯 Dest #N` (change a destination channel/topic). Every change is saved to MongoDB memory immediately.
+* **Pagination:** 4 watchers/page by default; if a page would exceed Telegram's message limit the bot automatically steps down to 3/page (then 2/1) so the list never gets cut off.
 * **Output Structure:**
   ```text
-  📊 Your Multi-Source Channel Mappings:
+  📊 Your Active Surveillance Channels (Watchers):
 
   1. 📥 Cinema Vault (Topic: 12)
      -1001987654321
@@ -468,7 +471,10 @@ Every configuration parameter is derived directly from the application source co
      ⤵️ Targets (2):
      • Backup Archive (-1001122334455)
      • VIP Streamers Topic: 4 (-1009988776655)
-  ```
+     📊 Copied Stats
+        📅 Today Copied: 3  |  🗓️ Weekly Copied: 12
+        📆 Monthly Copied: 40  |  ♾️ Lifetime Copied: 250
+    ```
 
 ---
 

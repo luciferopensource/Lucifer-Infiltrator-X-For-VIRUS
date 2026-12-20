@@ -1022,3 +1022,210 @@ def test_mywatchers_command_is_removed_and_watchers_remains():
 
 def test_open_access_flag_is_defined():
     assert isinstance(rb.ALLOW_OPEN_ACCESS, bool)
+
+
+class TestWatcherStatsAndPageSizing:
+    def test_watcher_ui_shows_copied_stats_and_edit_buttons(self, monkeypatch):
+        now = rb.datetime.datetime.now()
+        today_str = now.strftime("%Y-%m-%d")
+        year, week_num, _ = now.isocalendar()
+        week_str = f"{year}-W{week_num:02d}"
+        month_str = now.strftime("%Y-%m")
+
+        class FakeStatsDB:
+            async def get_forward_stats(self, uid):
+                return {"channels": {"-1001234567890": {
+                    "daily": {today_str: 4},
+                    "weekly": {week_str: 11},
+                    "monthly": {month_str: 25},
+                    "total": 77,
+                }}}
+
+        monkeypatch.setattr(rb, "db", FakeStatsDB())
+        watchers = [{
+            "user_id": 101, "source_id": -1001234567890, "source_title": "Stats Source",
+            "source_thread": None, "delay": 5, "allowed_types": ["Video"], "text_format": [],
+            "targets": [{"dest_id": -100999888, "dest_thread": None, "dest_title": "Dest One"}],
+        }]
+        text, markup = asyncio.run(rb.build_watchers_page_ui(watchers, page=0))
+        assert "<code>4</code>/page" in text
+        assert "Today Copied: <code>4</code>" in text
+        assert "Weekly Copied: <code>11</code>" in text
+        assert "Monthly Copied: <code>25</code>" in text
+        assert "Lifetime Copied: <code>77</code>" in text
+        callbacks = _callbacks(markup)
+        assert "watchers_edit:timing:0:0:0" in callbacks
+        assert "watchers_edit:source:0:0:0" in callbacks
+        assert "watchers_edit:dest:0:0:0" in callbacks
+
+    def test_watcher_page_size_falls_back_from_4_to_3_near_text_limit(self, monkeypatch):
+        class FakeStatsDB:
+            async def get_forward_stats(self, uid):
+                return {}
+
+        monkeypatch.setattr(rb, "db", FakeStatsDB())
+        watchers = []
+        for i in range(4):
+            watchers.append({
+                "user_id": 101,
+                "source_id": -1001000000000 - i,
+                "source_title": ("S" * 330) + f" {i}",
+                "source_thread": None,
+                "delay": 3,
+                "allowed_types": ["Video", "Document"],
+                "text_format": [],
+                "targets": [
+                    {"dest_id": -1002000000000 - i, "dest_thread": None, "dest_title": "D" * 160},
+                    {"dest_id": -1003000000000 - i, "dest_thread": None, "dest_title": "E" * 160},
+                ],
+            })
+        text, markup = asyncio.run(rb.build_watchers_page_ui(watchers, page=0))
+        assert "<code>3</code>/page" in text
+        assert "<code>1/2</code>" in text
+        assert len(text) <= rb.WATCHERS_TEXT_LIMIT
+
+
+class FakeReplacementsDB:
+    def __init__(self):
+        self.rules = {}
+
+    async def get_replacements(self, uid):
+        return [dict(r) for r in self.rules.get(int(uid), [])]
+
+    async def add_replacement(self, uid, find_text, replace_text):
+        rules = self.rules.setdefault(int(uid), [])
+        for r in rules:
+            if r["find"].lower() == find_text.lower():
+                r["replace"] = replace_text
+                return True
+        rules.append({"find": find_text, "replace": replace_text})
+        return True
+
+    async def delete_replacement(self, uid, find_text):
+        self.rules[int(uid)] = [r for r in self.rules.get(int(uid), []) if r["find"].lower() != find_text.lower()]
+        return True
+
+    async def clear_replacements(self, uid):
+        self.rules[int(uid)] = []
+        return True
+
+
+class TestCaptionRenamingWizard:
+    def test_guided_add_replace_and_remove_flow(self, monkeypatch):
+        fake_db = FakeReplacementsDB()
+        monkeypatch.setattr(rb, "db", fake_db)
+        monkeypatch.setattr(rb, "USER_REPLACEMENTS", {})
+        monkeypatch.setattr(rb, "PENDING_REPLACE_WIZARD", {})
+        monkeypatch.setattr(rb, "is_authorized", lambda uid: True)
+
+        start_msg = FakeMessage("/addreplace", user_id=999)
+        asyncio.run(rb.add_replace_command(None, start_msg))
+        assert rb.PENDING_REPLACE_WIZARD[999]["action"] == "add_find"
+        assert any("Send the word/text" in text for text, _ in start_msg.replies)
+
+        find_msg = FakeMessage("OLAMOVESXYZ@STR", user_id=999)
+        asyncio.run(rb.handle_replace_wizard_input(None, find_msg))
+        state = rb.PENDING_REPLACE_WIZARD[999]
+        assert state == {"action": "add_mode", "find": "OLAMOVESXYZ@STR"}
+        mode_kb = find_msg.replies[-1][1]["reply_markup"]
+        assert "repwiz:mode:remove" in _callbacks(mode_kb)
+        assert "repwiz:mode:replace" in _callbacks(mode_kb)
+
+        query_replace = FakeCallbackQuery("repwiz:mode:replace", r"^repwiz:mode:(remove|replace)$", user_id=999)
+        asyncio.run(rb.repwiz_mode_callback(None, query_replace))
+        assert rb.PENDING_REPLACE_WIZARD[999]["action"] == "add_replace"
+
+        repl_msg = FakeMessage("Lucifer Database", user_id=999)
+        asyncio.run(rb.handle_replace_wizard_input(None, repl_msg))
+        assert fake_db.rules[999] == [{"find": "OLAMOVESXYZ@STR", "replace": "Lucifer Database"}]
+        assert 999 not in rb.PENDING_REPLACE_WIZARD
+        assert any("Updated to Memory" in text for text, _ in repl_msg.replies)
+
+        # Remove mode saves an empty replacement (strip from captions)
+        rb.PENDING_REPLACE_WIZARD[999] = {"action": "add_mode", "find": "BadPromo"}
+        query_remove = FakeCallbackQuery("repwiz:mode:remove", r"^repwiz:mode:(remove|replace)$", user_id=999)
+        asyncio.run(rb.repwiz_mode_callback(None, query_remove))
+        assert {"find": "BadPromo", "replace": ""} in fake_db.rules[999]
+        assert query_remove.answers and "Updated to memory" in query_remove.answers[-1][0]
+
+    def test_rules_panel_lists_edit_and_delete_buttons(self):
+        fake_db = FakeReplacementsDB()
+        asyncio.run(fake_db.add_replacement(999, "OLAMOVESXYZ@STR", "Lucifer Database"))
+        old_db = rb.db
+        try:
+            rb.db = fake_db
+            text, markup = asyncio.run(rb.build_replacements_panel(999, page=0))
+        finally:
+            rb.db = old_db
+        assert "OLAMOVESXYZ@STR" in text and "Lucifer Database" in text
+        callbacks = _callbacks(markup)
+        assert "edit_rep:0" in callbacks and "del_rep:0" in callbacks
+
+
+class TestWatcherEditInputs:
+    def test_timing_input_updates_delay(self, monkeypatch):
+        calls = {}
+
+        class FakeDB:
+            async def update_watcher_delay(self, owner_id, source_id, source_thread, delay):
+                calls["delay"] = (owner_id, source_id, source_thread, delay)
+                return True
+
+        monkeypatch.setattr(rb, "db", FakeDB())
+        msg = FakeMessage("7", user_id=999)
+        pending = {
+            "action": "timing", "owner_id": 555, "source_id": -1001234567890,
+            "source_thread": None, "page": 0, "admin": 0,
+        }
+        asyncio.run(rb.handle_watcher_edit_input(None, msg, pending))
+        assert calls["delay"] == (555, -1001234567890, None, 7)
+        assert any("Forward Timing Updated To Memory" in text for text, _ in msg.replies)
+
+    def test_destination_input_updates_target(self, monkeypatch):
+        calls = {}
+
+        class FakeDB:
+            async def update_watcher_target(self, owner_id, source_id, source_thread, target_idx, new_dest_id, new_dest_thread, new_dest_title):
+                calls["target"] = (owner_id, source_id, source_thread, target_idx, new_dest_id, new_dest_thread, new_dest_title)
+                return True
+
+        async def fake_resolve(client, user_id, channel_id, require_channel=False):
+            return -100555666777, "New Dest", False, None
+
+        monkeypatch.setattr(rb, "db", FakeDB())
+        monkeypatch.setattr(rb, "resolve_telegram_chat_title", fake_resolve)
+        msg = FakeMessage("-100555666777", user_id=999)
+        pending = {
+            "action": "dest", "owner_id": 555, "source_id": -1001234567890,
+            "source_thread": None, "target_idx": 1, "page": 0, "admin": 0,
+        }
+        asyncio.run(rb.handle_watcher_edit_input(None, msg, pending))
+        assert calls["target"] == (555, -1001234567890, None, 1, -100555666777, None, "New Dest")
+        assert any("Watcher Destination Updated To Memory" in text for text, _ in msg.replies)
+
+
+def test_new_watcher_and_renaming_callbacks_route_to_handlers():
+    handlers = _callback_regex_handlers()
+    expected = {
+        "watchers_edit:timing:0:1:0": "watcher_edit_action_callback",
+        "watchers_destedit:0:1:0:0": "watcher_dest_edit_callback",
+        "watchers_edit_cancel": "watcher_edit_cancel_callback",
+        "repwiz_start": "repwiz_start_callback",
+        "repwiz:mode:remove": "repwiz_mode_callback",
+        "repwiz_cancel": "repwiz_cancel_callback",
+        "rep_page:0": "rep_page_callback",
+        "edit_rep:0": "edit_rep_callback",
+        "edit_rep_field:find:0": "edit_rep_field_callback",
+    }
+    for data, handler_name in expected.items():
+        found = None
+        for h in handlers:
+            if h["group"] != 0:
+                continue
+            for pat in h["patterns"]:
+                if re.search(pat, data):
+                    found = h["func"]
+                    break
+            if found:
+                break
+        assert found == handler_name, data

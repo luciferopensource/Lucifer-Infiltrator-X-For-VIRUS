@@ -302,3 +302,23 @@ Comprehensive code audit conducted by Senior Software Engineer and Code Auditor.
 - **Tests actually run:** `python -m py_compile restrict_bot.py` passed; `pytest tests -q` → **171 passed** (94 existing + 77 flow tests) on 2026-12-21.
 - **Not verified:** no live Telegram send, watcher route, Render deploy or real MongoDB call was executed; transfer/FloodWait behaviour remains untested live.
 - **Next action:** redeploy and send `/setcommands`; verify `/admins`, `/watch -100...`, delete confirmations, `/botstats` and `/logout` on Telegram.
+
+## Watcher editor, per-watcher copied stats and caption renaming wizard (2026-12-21)
+
+- **Branch / commit:** `main`; feature committed on 2026-12-21.
+- **Files touched:** `restrict_bot.py`, `tests/test_restrict_bot_flows.py`, `README.md`, `PROJECT_MEMORY.md`.
+- **Watcher `/watchers` panel:**
+  - Each watcher now shows `📊 Copied Stats`: 📅 Today Copied, 🗓️ Weekly Copied, 📆 Monthly Copied and ♾️ Lifetime Copied, read from `stats.channels.<source_id>` for that watcher's owner.
+  - Inline edit buttons per watcher: `⏱ Time #N` (delay 0–3600s), `🛰 Source #N` (change source channel/topic) and `🎯 Dest #N` (pick and change a destination channel/topic). Prompts store pending state in `PENDING_WATCHER_EDIT`; inputs are validated through `parse_channel_reference` + `resolve_telegram_chat_title(require_channel=True)` / `resolve_invite_reference`.
+  - New `Database.update_watcher_delay`, `update_watcher_source`, `update_watcher_target` persist changes to MongoDB immediately; source edits reject duplicate routes.
+  - Pagination starts at 4 watchers/page and automatically steps down to 3 (then 2/1) if any rendered page would exceed the 3800-char safety limit (`WATCHERS_TEXT_LIMIT`).
+  - Watcher forwarding paths now pass `source_id=chat_id` to `inc_forward_stats` (including bot-copy success and text watcher copies), so per-watcher stats actually accumulate.
+  - `build_watchers_page_ui` is now async; all three callsites await it.
+- **Caption renaming management:**
+  - New guided command `/addreplace` (aliases `/addrename`, `/addrule`, `/replacewizard`): asks for the text to remove/replace, shows inline `🗑 Remove` / `♻️ Replace`, then asks for the replacement word and saves with "Updated to Memory!" feedback. State held in `PENDING_REPLACE_WIZARD` and cleared by commands/cancel.
+  - `/replace` now opens a paginated rules panel (6/page) with Edit and Delete buttons; no-arg `/replace` and dashboard "Re-Brand Rules" use the same panel.
+  - Edit flow lets the operator edit the find text or replacement text (`edit_rep`, `edit_rep_field` callbacks); sending `-` for a replacement removes the rule. Remove mode stores an empty replacement so matching text is stripped.
+- **Branding invariant:** Lucifer Cloud Engine template/branding untouched; no caption/sanitiser/renaming function was modified.
+- **Tests actually run:** `python -m py_compile restrict_bot.py` passed; `pytest tests -q` → **178 passed (94 existing forwarder + 84 flow tests)** on 2026-12-21.
+- **Not verified:** live Telegram rendering of the new inline prompts/callbacks, Render deployment, and real MongoDB writes were not executed; only mocked/fake DB tests ran.
+- **Next action:** redeploy, run `/setcommands`, open `/watchers` to check copied stats/edit buttons, and try `/addreplace` end-to-end.
