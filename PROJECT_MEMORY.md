@@ -73,7 +73,9 @@ Still one module, internally layered:
   forum `thread_id` routing, content-type filters, `/watch`, `/watchers`, `/removetarget`,
   `/removesource`.
 - **Operator surface**: `/status`, `/botstats`, `/log`, `/broadcast`, `/kickuser`,
-  `/setcommands`, `/cancel`, `/tasks`, `/channelstats`, `/mywatchers`, `/pixel`, `/toggledl`.
+  `/setcommands`, `/cancel`, `/tasks`, `/channelstats`, `/pixel`, `/toggledl`,
+  `/admins`, `/addadmin`, `/removeadmin`, `/addowner`, `/removeowner`
+  (`/mywatchers` removed — use `/watchers`).
 - **Health probe**: `aiohttp` server binding `0.0.0.0:$PORT` (default 8080) answering `/` and
   `/health` with `OK`, started as a background task.
 
@@ -282,3 +284,20 @@ Comprehensive code audit conducted by Senior Software Engineer and Code Auditor.
 - **Tests actually run:** `pytest tests/test_forwarder_engine.py -q --tb=line` → **94 passed** (2026-12-17).
 - **Not verified:** no live Telegram forward was executed.
 - **Next action:** redeploy and confirm a live caption no longer contains the link.
+
+## Operator flows: bot-managed roles, restart notice, strict channel input and confirmations (2026-12-21)
+
+- **Branch / commit:** `main` (base `910d92d`; update committed on 2026-12-21).
+- **Files touched:** `restrict_bot.py`, `tests/test_restrict_bot_flows.py` (new, 75 tests), `README.md`, `PROJECT_MEMORY.md`.
+- **Work done (ported from Restrict-main while keeping this repo's Lucifer Cloud Engine template/branding untouched):**
+  - **Dynamic roles:** `/admins` panel (inline Add Admin / Add Owner and per-role 🗑️ Remove) plus `/addadmin`, `/removeadmin`, `/addowner`, `/removeowner`; roles persisted in MongoDB `bot_roles`, loaded at startup. Owners can also disable environment admins via a persisted `removed` override (restored by `/addadmin`); the environment owner, last owner and self-removal stay protected.
+  - **Restart/crash notice:** startup and unhandled crash after startup both send a styled banner (HH:MM:SS time, DD/MM/YYYY date, emojis) to `LOG_CHANNEL` and owner DMs.
+  - **Watch / channel input:** `/watch -100...` works directly; strict `parse_channel_reference` accepts numeric IDs (`-100...`, optional title/topic), `t.me/c/...` links (topic-aware), `t.me/username`, `@username` and invite links; arbitrary words (`A`, `abc`) are rejected and usernames must resolve on Telegram; user/bot private chats are rejected as channels.
+  - **Saved channel deletes:** bulk-delete X button now opens a Yes/No confirmation before deleting; added Delete ALL Source/Destination buttons with Yes/No confirmation; channel picker callbacks are answered.
+  - **`/botstats`:** per-user Kick button confirms Yes/No; Delete button added for every directory user and confirms before removing the user record, sessions, tasks and bot-managed roles. `/kickuser` also asks confirmation.
+  - **Login/logout:** logout active/all, login choice with existing account, and saved-account deletion all ask Yes/No confirmation. Login success (string session and phone/2FA) now sends a brand-new message instead of editing the old one; progress/2FA/password messages are cleaned up.
+  - **Removed `/mywatchers`** — use `/watchers`.
+- **Branding invariant:** no caption/sanitiser/renaming function was modified; the native Lucifer Cloud Engine cinematic template preservation and its hyperlinks/`⚜️ Powered By` footer remain intact.
+- **Tests actually run:** `python -m py_compile restrict_bot.py` passed; `pytest tests -q` → **169 passed** (94 existing + 75 new flow tests) on 2026-12-21.
+- **Not verified:** no live Telegram send, watcher route, Render deploy or real MongoDB call was executed; transfer/FloodWait behaviour remains untested live.
+- **Next action:** redeploy and send `/setcommands`; verify `/admins`, `/watch -100...`, delete confirmations, `/botstats` and `/logout` on Telegram.

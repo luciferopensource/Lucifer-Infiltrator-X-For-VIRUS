@@ -374,8 +374,8 @@ Every configuration parameter is derived directly from the application source co
 | `/start` | — | All Users | `/start` | Initializes conversation, registers user in database, displays primary menu. |
 | `/help` | — | All Users | `/help` | Displays complete operator manual, syntax guidelines, and examples. |
 | `/dl` | — | All Users | `/dl [Link]` *(or reply)* | Initiates single or batch file extraction and destination forwarding. |
-| `/watch` | — | Private Chat | `/watch <Link>` | Interactive wizard to configure a 24/7 autonomous channel watcher. |
-| `/watchers` | `/list` | Private Chat | `/watchers` | Lists all active watchers with source, filters, formats, and targets. |
+| `/watch` | — | Private Chat | `/watch [ID \| Link \| @username]` | Interactive wizard to configure a 24/7 autonomous channel watcher (numeric IDs like `-100...` supported directly). |
+| `/watchers` | `/list` | Private Chat | `/watchers` | Lists all active watchers (oldest → newest) with source, filters, formats, and targets. |
 | `/removetarget`| `/remove_target` | Private Chat | `/removetarget <src> <dst>` | Removes a specific destination channel from an active watcher. |
 | `/removesource`| `/unwatch` | Private Chat | `/unwatch <source_id>` | Terminates an entire watcher pipeline for a given source channel. |
 | `/addsourcechannel` | `/addsource` | Private Chat | `/addsourcechannel [ID/Link]` | Registers and auto-names a source channel in persistent memory. |
@@ -384,10 +384,16 @@ Every configuration parameter is derived directly from the application source co
 | `/viewdestinationchannels` | `/viewdest` | Private Chat | `/viewdestinationchannels` | Interactive 10-per-page explorer for saved destination channels with deletion. |
 | `/tasks` | `/progress`| Private Chat | `/tasks` | Refreshes and re-displays active progress cards for ongoing tasks. |
 | `/cancel` | — | All Users | `/cancel` | Opens interactive menu to terminate specific tasks or all user tasks. |
-| `/login` | — | Private Chat | `/login` | Interactive phone login wizard generating a secure Pyrogram Userbot session. |
-| `/logout` | — | Private Chat | `/logout` | Terminates active user session on Telegram and clears database storage. |
+| `/login` | — | Private Chat | `/login` | Interactive phone / string-session login wizard (asks Yes/No confirmation before replacing an active account; success is delivered as a new message). |
+| `/logout` | — | Private Chat | `/logout` | Shows a Yes/No confirmation, then terminates the active session or all saved accounts. |
 | `/status` | — | Admins & Sudos | `/status` | Displays system hardware metrics (CPU, RAM, Disk, Uptime, Queue). |
-| `/botstats` | — | Admins Only | `/botstats` | Detailed analytics breakdown of registered users, sessions, and tasks. |
+| `/botstats` | — | Admins Only | `/botstats` | User directory with per-user **Kick** (logged-in users) and **Delete** buttons — both require Yes/No confirmation. |
+| `/admins` | `/roles`, `/manageadmins` | Owners (Admins: view) | `/admins` | Bot access-control panel: lists fixed environment owners/admins and DB-managed roles with add/remove buttons. |
+| `/addadmin` | — | Owners Only | `/addadmin <user_id \| @username>` | Grants persistent bot-admin access (stored in MongoDB; survives restarts). |
+| `/removeadmin` | — | Owners Only | `/removeadmin <user_id \| @username>` | Removes a bot-managed admin, or disables an environment-defined admin via a persisted `removed` override in MongoDB. The environment owner stays protected. |
+| `/addowner` | — | Owners Only | `/addowner <user_id \| @username>` | Adds another bot owner (owners can manage other owners and admins). |
+| `/removeowner` | — | Owners Only | `/removeowner <user_id \| @username>` | Removes a bot-managed owner; the environment owner and the last remaining owner cannot be removed. |
+| `/kickuser` | `/logoutuser`, `/kicksession` | Admins Only | `/kickuser <user_id>` | Asks Yes/No confirmation, then kicks a user's session and cancels running tasks. |
 | `/log` | — | Admins & Sudos | `/log` | Transmits the active application log file (`bot.log`) as a Telegram document. |
 | `/broadcast` | — | Admins Only | `/broadcast` *(reply)* | Broadcasts the replied message to all registered bot users with metrics. |
 | `/channelstats` | `/watchstats`, `/stats`, `/analytics` | All Users | `/channelstats` | Performance & Channel Intelligence Dashboard (Daily, Weekly, Monthly, Lifetime deliveries). |
@@ -428,8 +434,12 @@ Every configuration parameter is derived directly from the application source co
 ### 🛰️ `/watch` — LIVE SURVEILLANCE & AUTO-FORWARDER
 ◈━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━◈
 * **Purpose:** Installs a permanent 24/7 background watcher on a source channel or forum topic.
-* **Syntax:** `/watch` *(select from saved source channels)* or `/watch <Link>`
-* **Access:** Private chat only.
+* **Syntax:** `/watch` *(select from saved source channels)* or `/watch <ID | Link | @username>`
+* **Supported source formats:**
+  * Numeric channel ID: `-1001234567890` (or with a custom title: `-1001234567890 My Backup Channel`)
+  * Topic ID: `-1001234567890/45` or `https://t.me/c/1234567890/45`
+  * Channel link / username: `https://t.me/mychannelusername` or `@mychannelusername`
+* **Access:** Private chat only. Random words are rejected; usernames must resolve on Telegram.
 * **Interactive Setup Flow:**
   1. **Source Analysis:** Verifies peer accessibility and detects forum thread IDs.
   2. **Target Destination:** Choose DM or specify custom channel ID/username.
@@ -496,13 +506,13 @@ Every configuration parameter is derived directly from the application source co
 ◈━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━◈
 * **Purpose:** Authenticates a personal Telegram account to unlock restricted channels without exposing raw session strings in environment files.
 * **Login Flow:**
-  1. Issue `/login`.
+  1. Issue `/login`. If an active session already exists, the bot asks for **Yes / No** confirmation first.
   2. Sends phone number in international format (`+447911123456`).
   3. **Critical OTP Formatting:** The 5-digit Telegram code **must** be sent with spaces (e.g. `1 2 3 4 5`) to circumvent automated Telegram security blocking.
   4. Submits Two-Step Verification (2FA) password if enabled on the account.
-  5. Stores encrypted session string in MongoDB `users` collection and initializes `user_client`.
+  5. Stores encrypted session string in MongoDB `users` collection and initializes `user_client`. Success is sent as a new message after clearing the progress/2FA messages.
 * **Logout Flow:**
-  1. Issue `/logout`.
+  1. Issue `/logout` and confirm **Yes / No** in the inline prompt.
   2. Disconnects userbot instance and calls MTProto `log_out()` to unregister device authorization.
   3. Purges session keys from database.
 
@@ -532,11 +542,15 @@ Every configuration parameter is derived directly from the application source co
 ---
 
 ◈━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━◈
-### 📈 `/botstats` — ADMINISTRATIVE USER ANALYTICS
+### 📈 `/botstats` & `/admins` — USER ANALYTICS & ACCESS CONTROL
 ◈━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━◈
-* **Purpose:** Generates a real-time audit report detailing all registered users, active session authorizations, and current tasks.
-* **Syntax:** `/botstats`
-* **Access:** Strictly restricted to `ADMINS`.
+* **Purpose:** `/botstats` generates a real-time audit report of registered users, sessions, and tasks with per-user moderation buttons. `/admins` manages bot owners/admins without editing Render environment variables.
+* **Syntax:** `/botstats` · `/admins` · `/addadmin <id|@username>` · `/removeadmin <id|@username>` · `/addowner <id|@username>` · `/removeowner <id|@username>`
+* **Access:** `/botstats`, `/admins`, `/kickuser` → admins; adding/removing roles → owners only.
+* **Confirmations:** Kick, Delete User, Remove Role, Remove Account, Logout and Login-with-existing-account all show a **Yes / No** confirmation card before doing anything.
+* **Persistence:** Bot-managed owners/admins are stored in the `bot_roles` MongoDB collection and loaded at startup. Environment admins can also be disabled from the bot (stored as a `removed` override row, restored with `/addadmin`); the environment owner (`OWNER_ID`) stays protected from bot-side removal.
+* **Directory delete:** Removes the user record, clears their session/accounts, stops their client, cancels tasks and revokes any bot-managed role. The environment owner and your own account cannot be deleted.
+* **Startup / crash notice:** Every restart (and unhandled crash after startup) sends a styled banner with `HH:MM:SS` time and `DD/MM/YYYY` date to the log channel (`LOG_CHANNEL`) and the owner's chat with the bot.
 
 ---
 

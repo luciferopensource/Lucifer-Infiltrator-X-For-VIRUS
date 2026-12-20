@@ -162,7 +162,32 @@ AUTH_USERS = set(ADMINS + SUDOS + AUTH_USERS_EXTRA)
 if OWNER_ID:
     AUTH_USERS.add(OWNER_ID)
 
+# --- Environment baseline vs. bot-managed (dynamic) roles ---
+# Env-defined owners stay permanent; env-defined admins can be disabled from the bot
+# (persisted as a "removed" override row in MongoDB). Bot-added roles live in MongoDB.
+ENV_OWNER_IDS = {OWNER_ID} if OWNER_ID else set()
+ENV_SUPER_ADMINS = set(SUPER_ADMINS)
+ENV_AUTH_USERS = set(AUTH_USERS)
+DYNAMIC_OWNERS = set()
+DYNAMIC_ADMINS = set()
+REVOKED_ENV_ADMINS = set()
+
 UNAUTH_NOTIFY_CACHE = {}  # user_id -> timestamp (throttle access denial notices)
+
+def is_owner(user_id: int) -> bool:
+    if not user_id:
+        return False
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return False
+    if uid in (ENV_OWNER_IDS | DYNAMIC_OWNERS):
+        return True
+    # Deployment configured only ADMINS/SUDOS with no OWNER_ID: existing full admins
+    # act as owners so roles can still be managed via the bot.
+    if not ENV_OWNER_IDS and not DYNAMIC_OWNERS:
+        return uid in (ENV_SUPER_ADMINS - REVOKED_ENV_ADMINS)
+    return False
 
 def is_admin(user_id: int) -> bool:
     if not user_id:
@@ -221,7 +246,7 @@ HELP_PAGES = {
 ━━━━━━━━━━━━━━━━━━
 <blockquote expandable>
 1️⃣ Send <code>/watch</code> alone → choose a saved source.
-2️⃣ Or send <code>/watch &lt;source link&gt;</code>.
+2️⃣ Or send <code>/watch &lt;source link&gt;</code> (numeric ID, @username or t.me link).
 3️⃣ Choose the destination: channel, group, DM or forum topic.
 4️⃣ Select content types and speed delay.
 5️⃣ Start the route.
@@ -317,7 +342,7 @@ HELP_PAGES = {
 🔐 <b>Account:</b> <code>/login</code>, <code>/logout</code>, <code>/accounts</code>, <code>/switchaccount</code>
 📊 <b>Stats:</b> <code>/status</code>, <code>/stats</code>, <code>/channelstats</code>, <code>/tasks</code>, <code>/progress</code>, <code>/cancel</code>
 ⚙️ <b>Engine:</b> <code>/toggledl</code>, <code>/setcommands</code>, <code>/pixel</code>
-👑 <b>Admin:</b> <code>/botstats</code>, <code>/log</code>, <code>/broadcast</code>
+👑 <b>Admin:</b> <code>/botstats</code>, <code>/admins</code>, <code>/log</code>, <code>/broadcast</code>
 </blockquote>
 ━━━━━━━━━━━━━━━━━━
 <i>Use the module buttons for detailed steps.</i>""",
@@ -521,6 +546,76 @@ class Database:
         except Exception as e:
             print(f"Error deleting saved channel: {e}")
             return False
+
+    async def delete_all_saved_channels(self, user_id: int, channel_type: str = "dest"):
+        if self.db is None:
+            return 0
+        try:
+            query = {"user_id": int(user_id)}
+            ch_type = str(channel_type or "dest").lower()
+            if ch_type == "dest":
+                query["channel_type"] = {"$in": ["dest", None]}
+            elif ch_type != "all":
+                query["channel_type"] = ch_type
+            res = await self.db.saved_channels.delete_many(query)
+            return int(res.deleted_count or 0)
+        except Exception as e:
+            print(f"Error deleting all saved channels: {e}")
+            return 0
+
+    # --- Bot-managed roles (owners/admins added via bot commands) ---
+    async def add_bot_role(self, user_id: int, role: str, added_by: int = None):
+        if self.db is None:
+            return False
+        try:
+            role_name = str(role or "").lower()
+            if role_name not in ("owner", "admin", "removed"):
+                return False
+            await self.db.bot_roles.update_one(
+                {"user_id": int(user_id)},
+                {"$set": {
+                    "user_id": int(user_id),
+                    "role": role_name,
+                    "added_by": int(added_by) if added_by else None,
+                    "added_at": datetime.datetime.now()
+                }},
+                upsert=True
+            )
+            return True
+        except Exception as e:
+            print(f"Error saving bot role: {e}")
+            return False
+
+    async def remove_bot_role(self, user_id: int) -> bool:
+        if self.db is None:
+            return False
+        try:
+            res = await self.db.bot_roles.delete_one({"user_id": int(user_id)})
+            return res.deleted_count > 0
+        except Exception as e:
+            print(f"Error removing bot role: {e}")
+            return False
+
+    async def get_bot_roles(self):
+        if self.db is None:
+            return []
+        try:
+            cursor = self.db.bot_roles.find({})
+            roles = []
+            async for r in cursor:
+                roles.append(r)
+            return roles
+        except Exception as e:
+            print(f"Error fetching bot roles: {e}")
+            return []
+
+    async def get_user(self, user_id: int):
+        if self.col is None:
+            return None
+        try:
+            return await self.col.find_one({"id": int(user_id)})
+        except Exception:
+            return None
 
     async def update_channel_title(self, user_id: int, channel_id, new_title: str, channel_type: str = None, thread_id=None):
         if self.db is None:
@@ -1194,6 +1289,215 @@ class Database:
 db = Database(DB_URI, DB_NAME)
 
 # ==============================================================================
+# --- BOT-MANAGED OWNERS / ADMINS (persisted in MongoDB) ---
+# ==============================================================================
+
+def _sync_role_memory():
+    """Rebuild live permission sets from env baseline + DB-managed roles/overrides."""
+    active_env_supers = ENV_SUPER_ADMINS - REVOKED_ENV_ADMINS
+    active_env_auth = ENV_AUTH_USERS - REVOKED_ENV_ADMINS
+    SUPER_ADMINS.clear()
+    SUPER_ADMINS.update(active_env_supers | DYNAMIC_ADMINS | DYNAMIC_OWNERS)
+    AUTH_USERS.clear()
+    AUTH_USERS.update(active_env_auth | DYNAMIC_ADMINS | DYNAMIC_OWNERS)
+
+
+async def load_dynamic_roles():
+    """Load DB-managed owners/admins and env-admin overrides on startup."""
+    DYNAMIC_OWNERS.clear()
+    DYNAMIC_ADMINS.clear()
+    REVOKED_ENV_ADMINS.clear()
+    if db and db.db is not None:
+        try:
+            for row in await db.get_bot_roles():
+                try:
+                    uid = int(row.get("user_id"))
+                except (TypeError, ValueError):
+                    continue
+                role = str(row.get("role") or "").strip().lower()
+                if role == "owner":
+                    DYNAMIC_OWNERS.add(uid)
+                elif role == "admin":
+                    DYNAMIC_ADMINS.add(uid)
+                elif role == "removed" and uid in ENV_SUPER_ADMINS and uid not in ENV_OWNER_IDS:
+                    REVOKED_ENV_ADMINS.add(uid)
+        except Exception as e:
+            print(f"⚠️ [ROLES] Could not load dynamic roles: {e}")
+    _sync_role_memory()
+    if DYNAMIC_OWNERS or DYNAMIC_ADMINS or REVOKED_ENV_ADMINS:
+        print(
+            f"👑 [ROLES] Loaded {len(DYNAMIC_OWNERS)} owner(s), {len(DYNAMIC_ADMINS)} admin(s), "
+            f"{len(REVOKED_ENV_ADMINS)} disabled env-admin(s) from database."
+        )
+    return len(DYNAMIC_OWNERS), len(DYNAMIC_ADMINS)
+
+
+async def promote_dynamic_role(target_id: int, role: str, added_by: int = None):
+    """Persist and activate a bot-managed 'owner' or 'admin'. Returns (ok, message)."""
+    try:
+        target_id = int(target_id)
+    except (TypeError, ValueError):
+        return False, "Invalid user ID."
+    role = str(role or "").strip().lower()
+    if role not in ("owner", "admin"):
+        return False, "Invalid role."
+
+    restoring_env_admin = False
+    if role == "admin":
+        if target_id in ENV_SUPER_ADMINS:
+            if target_id in REVOKED_ENV_ADMINS:
+                restoring_env_admin = True
+            else:
+                return False, f"User {target_id} already has permanent admin access from environment variables."
+        if target_id in DYNAMIC_OWNERS and not restoring_env_admin:
+            return False, f"User {target_id} is already a bot owner."
+        if target_id in DYNAMIC_ADMINS and not restoring_env_admin:
+            return False, f"User {target_id} is already a bot admin."
+    else:
+        if target_id in ENV_OWNER_IDS:
+            return False, f"User {target_id} is already the environment owner."
+        if target_id in DYNAMIC_OWNERS:
+            return False, f"User {target_id} is already a bot owner."
+
+    if not db or db.db is None:
+        return False, "Database is not connected."
+
+    if restoring_env_admin:
+        # Clear the 'removed' override row -> environment admin becomes active again.
+        try:
+            await db.remove_bot_role(target_id)
+        except Exception:
+            pass
+        REVOKED_ENV_ADMINS.discard(target_id)
+        _sync_role_memory()
+        try:
+            await send_log(f"👑 <b>Role restored:</b> environment admin <code>{target_id}</code> re-enabled by <code>{added_by or 'system'}</code>.")
+        except Exception:
+            pass
+        return True, f"Environment admin {target_id} was re-enabled."
+
+    ok = await db.add_bot_role(target_id, role, added_by=added_by)
+    if not ok:
+        return False, "Could not save the role to the database."
+
+    REVOKED_ENV_ADMINS.discard(target_id)
+    if role == "owner":
+        DYNAMIC_ADMINS.discard(target_id)
+        DYNAMIC_OWNERS.add(target_id)
+    else:
+        DYNAMIC_ADMINS.add(target_id)
+    _sync_role_memory()
+
+    verb = "promoted to bot owner" if role == "owner" else "granted bot admin access"
+    try:
+        asyncio.create_task(register_bot_commands(app))
+    except Exception:
+        pass
+    try:
+        await send_log(f"👑 <b>Role added:</b> <code>{target_id}</code> was {verb} by <code>{added_by or 'system'}</code>.")
+    except Exception:
+        pass
+    return True, f"User {target_id} was {verb}."
+
+
+async def demote_dynamic_role(target_id: int, role: str, actor_id: int = None):
+    """Remove a bot-managed owner/admin or disable an env admin at runtime. Returns (ok, message)."""
+    try:
+        target_id = int(target_id)
+    except (TypeError, ValueError):
+        return False, "Invalid user ID."
+    role = str(role or "").strip().lower()
+    if role not in ("owner", "admin"):
+        return False, "Invalid role."
+    if actor_id is not None and int(actor_id) == target_id and role == "owner":
+        return False, "You cannot remove yourself as owner. Ask another owner to do it."
+
+    disable_env_admin = False
+    if role == "owner":
+        if target_id in ENV_OWNER_IDS:
+            return False, f"User {target_id} is the environment owner and is protected from bot-side removal."
+        if target_id not in DYNAMIC_OWNERS:
+            if target_id in ENV_SUPER_ADMINS:
+                return False, f"User {target_id} is an environment admin, not a bot-managed owner."
+            return False, f"User {target_id} is not a bot-managed owner."
+        remaining_owners = (ENV_OWNER_IDS | DYNAMIC_OWNERS) - {target_id}
+        if not remaining_owners:
+            return False, "At least one bot owner must remain configured."
+    else:
+        if target_id in DYNAMIC_OWNERS:
+            return False, f"User {target_id} is a bot owner; remove the owner role first."
+        if target_id in ENV_OWNER_IDS:
+            return False, f"User {target_id} is the protected environment owner."
+        if target_id in ENV_SUPER_ADMINS and target_id not in DYNAMIC_ADMINS:
+            if target_id in REVOKED_ENV_ADMINS:
+                return False, f"Environment admin {target_id} is already disabled."
+            disable_env_admin = True
+        elif target_id not in DYNAMIC_ADMINS:
+            return False, f"User {target_id} is not a bot-managed admin."
+
+    if not db or db.db is None:
+        return False, "Database is not connected."
+
+    if disable_env_admin:
+        ok = await db.add_bot_role(target_id, "removed", added_by=actor_id)
+        if not ok:
+            return False, "Could not save the role override to the database."
+        REVOKED_ENV_ADMINS.add(target_id)
+        _sync_role_memory()
+        verb = "disabled from bot admins (environment override)"
+    else:
+        removed = await db.remove_bot_role(target_id)
+        if not removed:
+            return False, "Role row was not found in the database."
+        DYNAMIC_OWNERS.discard(target_id)
+        DYNAMIC_ADMINS.discard(target_id)
+        _sync_role_memory()
+        verb = "removed from bot owners" if role == "owner" else "removed from bot admins"
+
+    try:
+        asyncio.create_task(register_bot_commands(app))
+    except Exception:
+        pass
+    try:
+        await send_log(f"👑 <b>Role removed:</b> <code>{target_id}</code> was {verb} by <code>{actor_id or 'system'}</code>.")
+    except Exception:
+        pass
+    return True, f"User {target_id} was {verb}."
+
+
+async def revoke_any_dynamic_role(target_id: int) -> bool:
+    """Drop any DB-managed role for a deleted user; disable env admins via override (env owner protected)."""
+    try:
+        target_id = int(target_id)
+    except (TypeError, ValueError):
+        return False
+    if target_id in ENV_OWNER_IDS:
+        return False
+    if target_id in ENV_SUPER_ADMINS and target_id not in DYNAMIC_OWNERS and target_id not in DYNAMIC_ADMINS:
+        if target_id in REVOKED_ENV_ADMINS:
+            return False
+        try:
+            ok = await db.add_bot_role(target_id, "removed", added_by=None)
+        except Exception:
+            return False
+        if not ok:
+            return False
+        REVOKED_ENV_ADMINS.add(target_id)
+        _sync_role_memory()
+        return True
+    if target_id not in DYNAMIC_OWNERS and target_id not in DYNAMIC_ADMINS:
+        return False
+    try:
+        await db.remove_bot_role(target_id)
+    except Exception:
+        return False
+    DYNAMIC_OWNERS.discard(target_id)
+    DYNAMIC_ADMINS.discard(target_id)
+    _sync_role_memory()
+    return True
+
+
+# ==============================================================================
 # --- CLIENT & GLOBAL STATE ---
 # ==============================================================================
 
@@ -1592,9 +1896,22 @@ async def ask_listener(client, message):
         future.set_result(message)
     message.stop_propagation()
 
+
+@app.on_message(filters.private & filters.regex(r"^/"), group=-3)
+async def clear_pending_prompts_on_command(client, message):
+    """Navigation commands must not be consumed as an answer to a pending prompt."""
+    if not message.chat or message.chat.type != enums.ChatType.PRIVATE:
+        return
+    user_id = message.from_user.id if message.from_user else 0
+    if not user_id or getattr(message.from_user, "is_bot", False):
+        return
+    PENDING_ROLE_ACTION.pop(user_id, None)
+    PENDING_ADD_CHANNEL.pop(user_id, None)
+
 # ==============================================================================
 
 BOT_START_TIME = time.time()
+BOT_RUNTIME_STARTED = False
 
 ACTIVE_PROCESSES = defaultdict(dict)
 ALBUM_BUFFERS = {}
@@ -1663,6 +1980,7 @@ USER_SEMAPHORES = defaultdict(lambda: asyncio.Semaphore(USER_SEMAPHORE_LIMIT))
 
 PENDING_TASKS = {}
 PENDING_ADD_CHANNEL = {}  # user_id -> prompt_message_id
+PENDING_ROLE_ACTION = {}  # user_id -> {"action": "add_admin"|"add_owner", ...}
 PROGRESS = {}
 SESSION_STRING_SIZE = 351
 
@@ -3727,19 +4045,17 @@ async def build_bot_stats_ui(page: int = 1, page_size: int = 10):
             nav_row.append(InlineKeyboardButton("Next ▶️", callback_data=f"botstats_p:{page+1}"))
         buttons.append(nav_row)
 
-    # 🚪 Admin Kick / Logout User Buttons for logged-in users on this page
-    kick_buttons = []
+    # 🚪 Per-user moderation buttons (every action requires a Yes/No confirmation)
     for pos, u in enumerate(page_users, start=1):
         u_id = u.get("id", 0)
         has_sess = bool(u.get("session")) or (u_id in USER_CLIENTS)
+        raw_n = str(u.get("name") or u_id)
+        short_n = html.escape(raw_n)[:10]
+        row = []
         if has_sess:
-            raw_n = u.get("name") or str(u_id)
-            short_n = html.escape(str(raw_n))[:10]
-            kick_buttons.append(InlineKeyboardButton(f"🚪 Kick #{pos} ({short_n})", callback_data=f"kick_u:{u_id}:{page}"))
-    
-    # Place kick buttons in rows of 2
-    for k_idx in range(0, len(kick_buttons), 2):
-        buttons.append(kick_buttons[k_idx:k_idx + 2])
+            row.append(InlineKeyboardButton(f"🚪 Kick #{pos} ({short_n})", callback_data=f"kick_ask:{u_id}:{page}"))
+        row.append(InlineKeyboardButton(f"🗑️ Delete #{pos} ({short_n})", callback_data=f"udel_ask:{u_id}:{page}"))
+        buttons.append(row)
 
     buttons.append([
         InlineKeyboardButton("🔄 Refresh Stats", callback_data=f"botstats_p:{page}"),
@@ -3846,7 +4162,79 @@ async def get_user_client(user_id: int, session_string: str = None) -> Client | 
         print(f"Failed to start user client for {user_id}: {e}")
         return None
 
-@app.on_callback_query(filters.regex(r"^kick_u:(\d+):(\d+)"))
+async def _render_stats_action_confirm(query: CallbackQuery, action: str, target_id: int, page: int):
+    admin_id = query.from_user.id if query.from_user else 0
+    if not is_admin(admin_id):
+        return await query.answer("⛔ Access Denied: Administrator permission required.", show_alert=True)
+    if action not in ("kick", "delete"):
+        return await query.answer("Unknown action.", show_alert=True)
+
+    target_doc = await db.get_user(target_id) if (db and db.col is not None) else None
+    target_name = str((target_doc or {}).get("name") or f"User {target_id}")
+    safe_name = html.escape(target_name)
+    page_for_back = max(1, int(page or 1))
+
+    if action == "kick":
+        heading = "⚠️ <b>CONFIRM SESSION KICK</b>"
+        body = (
+            "Are you sure you want to terminate this user's Telegram session?\n\n"
+            "• Session and saved accounts will be cleared\n"
+            "• Userbot client will be stopped\n"
+            "• Running tasks will be cancelled\n\n"
+            "<i>The user must /login again for restricted features.</i>"
+        )
+        yes_label = "✅ Yes, Kick & Logout"
+        yes_cb = f"kick_do:{target_id}:{page}"
+    else:
+        heading = "⚠️ <b>CONFIRM USER DELETE</b>"
+        body = (
+            "Are you sure you want to remove this user from the bot directory?\n\n"
+            "• User record will be deleted from the database\n"
+            "• Session and saved accounts will be cleared\n"
+            "• Running tasks will be cancelled\n"
+            "• Bot-managed admin/owner role will be revoked\n\n"
+            "<i>This cannot be undone.</i>"
+        )
+        yes_label = "✅ Yes, Delete User"
+        yes_cb = f"udel_do:{target_id}:{page}"
+
+    text = (
+        f"{heading}\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        f"👤 <b>User:</b> {safe_name}\n"
+        f"🆔 <b>User ID:</b> <code>{target_id}</code>\n"
+        f"📄 <b>Stats Page:</b> <code>{page_for_back}</code>\n"
+        f"▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        f"{body}"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(yes_label, callback_data=yes_cb)],
+        [InlineKeyboardButton("❌ No, Cancel", callback_data=f"botstats_p:{page_for_back}")]
+    ])
+    try:
+        await query.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        pass
+    await query.answer()
+
+
+@app.on_callback_query(filters.regex(r"^kick_ask:(\d+):(\d+)$"))
+async def kick_user_ask_callback(client: Client, query: CallbackQuery):
+    await _render_stats_action_confirm(query, "kick", int(query.matches[0].group(1)), int(query.matches[0].group(2)))
+
+
+# Legacy buttons from older /botstats cards open the same confirmation instead of kicking instantly.
+@app.on_callback_query(filters.regex(r"^kick_u:(\d+):(\d+)$"))
+async def kick_user_legacy_callback(client: Client, query: CallbackQuery):
+    await _render_stats_action_confirm(query, "kick", int(query.matches[0].group(1)), int(query.matches[0].group(2)))
+
+
+@app.on_callback_query(filters.regex(r"^udel_ask:(\d+):(\d+)$"))
+async def user_delete_ask_callback(client: Client, query: CallbackQuery):
+    await _render_stats_action_confirm(query, "delete", int(query.matches[0].group(1)), int(query.matches[0].group(2)))
+
+
+@app.on_callback_query(filters.regex(r"^kick_do:(\d+):(-?\d+)$"))
 async def kick_user_callback(client: Client, query: CallbackQuery):
     admin_id = query.from_user.id if query.from_user else 0
     if not is_admin(admin_id):
@@ -3855,15 +4243,83 @@ async def kick_user_callback(client: Client, query: CallbackQuery):
     target_id = int(query.matches[0].group(1))
     page = int(query.matches[0].group(2))
 
-    await query.answer(f"⏳ Terminating session for user {target_id}...", show_alert=False)
     await force_logout_user(target_id)
+    try:
+        await send_log(f"🚪 <b>Admin kick:</b> <code>{target_id}</code> was logged out by <code>{admin_id}</code>.")
+    except Exception:
+        pass
+
+    if page >= 1:
+        text, markup = await build_bot_stats_ui(page=page)
+        try:
+            await query.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
+        except Exception:
+            pass
+    else:
+        result_text = (
+            f"✅ <b>User Successfully Kicked &amp; Logged Out!</b>\n\n"
+            f"• <b>Target User ID:</b> <code>{target_id}</code>\n"
+            f"• <b>Session Status:</b> Terminated &amp; Cleared from Database\n"
+            f"• <b>Running Tasks:</b> Cancelled"
+        )
+        try:
+            await query.message.edit_text(
+                result_text,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📊 View Updated Stats", callback_data="botstats_p:1")]])
+            )
+        except Exception:
+            pass
+    await query.answer(f"✅ User {target_id} logged out & session kicked!", show_alert=False)
+
+
+@app.on_callback_query(filters.regex(r"^udel_do:(\d+):(\d+)$"))
+async def user_delete_do_callback(client: Client, query: CallbackQuery):
+    admin_id = query.from_user.id if query.from_user else 0
+    if not is_admin(admin_id):
+        return await query.answer("⛔ Access Denied: Administrator permission required.", show_alert=True)
+
+    target_id = int(query.matches[0].group(1))
+    page = int(query.matches[0].group(2))
+
+    if target_id == admin_id:
+        return await query.answer("⚠️ You cannot delete your own account from the directory.", show_alert=True)
+    if target_id in ENV_OWNER_IDS:
+        return await query.answer("⚠️ The environment owner cannot be deleted from the directory.", show_alert=True)
+
+    target_doc = await db.get_user(target_id) if (db and db.col is not None) else None
+    if not target_doc:
+        await _render_stats_confirm_refresh(query, page)
+        return await query.answer("❌ User was not found in the directory.", show_alert=True)
+
+    await force_logout_user(target_id)
+    try:
+        await revoke_any_dynamic_role(target_id)
+    except Exception:
+        pass
+    try:
+        await db.delete_user(target_id)
+    except Exception as e:
+        return await query.answer(f"❌ Delete failed: {str(e)[:120]}", show_alert=True)
+    try:
+        await send_log(f"🗑️ <b>User directory delete:</b> <code>{target_id}</code> was removed by <code>{admin_id}</code>.")
+    except Exception:
+        pass
 
     text, markup = await build_bot_stats_ui(page=page)
     try:
         await query.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
     except Exception:
         pass
-    await query.answer(f"✅ User {target_id} logged out & session kicked!", show_alert=True)
+    await query.answer(f"✅ User {target_id} deleted from directory.", show_alert=False)
+
+
+async def _render_stats_confirm_refresh(query: CallbackQuery, page: int):
+    text, markup = await build_bot_stats_ui(page=page)
+    try:
+        await query.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
+    except Exception:
+        pass
+
 
 @app.on_message(filters.command(["kickuser", "logoutuser", "kicksession"]) & filters.private & ~filters.bot)
 async def kick_user_command(client: Client, message: Message):
@@ -3884,15 +4340,373 @@ async def kick_user_command(client: Client, message: Message):
     except ValueError:
         return await message.reply("⚠️ Invalid User ID. Must be a numeric Telegram ID.", quote=True)
 
-    status_msg = await message.reply(f"⏳ <i>Terminating session for user <code>{target_id}</code>...</i>", quote=True)
-    await force_logout_user(target_id)
-    await status_msg.edit(
-        f"✅ <b>User Successfully Kicked & Logged Out!</b>\n\n"
-        f"• <b>Target User ID:</b> <code>{target_id}</code>\n"
-        f"• <b>Session Status:</b> Terminated & Cleared from Database\n"
-        f"• <b>Running Tasks:</b> Cancelled",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📊 View Updated Stats", callback_data="botstats_p:1")]])
+    target_doc = await db.get_user(target_id) if (db and db.col is not None) else None
+    target_name = html.escape(str((target_doc or {}).get("name") or f"User {target_id}"))
+    confirm_text = (
+        "⚠️ <b>CONFIRM SESSION KICK</b>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        f"👤 <b>User:</b> {target_name}\n"
+        f"🆔 <b>User ID:</b> <code>{target_id}</code>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        "Are you sure you want to terminate this user's Telegram session and cancel their running tasks?"
     )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Yes, Kick & Logout", callback_data=f"kick_do:{target_id}:0")],
+        [InlineKeyboardButton("❌ No, Cancel", callback_data="close_menu")]
+    ])
+    await message.reply(confirm_text, reply_markup=kb, quote=True)
+
+
+# ==============================================================================
+# --- DYNAMIC OWNER / ADMIN MANAGEMENT (/admins, /addadmin, /addowner, ...) ---
+# ==============================================================================
+
+def _role_prompt_text(action: str) -> str:
+    label = "ADMIN" if action == "add_admin" else "OWNER"
+    return (
+        f"➕ <b>ADD NEW BOT {label}</b>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        f"Send the numeric Telegram <b>User ID</b> or <b>@username</b> of the user you want to add as a bot {label.lower()}.\n\n"
+        "💡 Find user IDs in <code>/botstats</code>.\n"
+        "<i>Send any other /command to cancel this prompt.</i>"
+    )
+
+
+async def _role_display_name(target_id: int) -> str:
+    try:
+        doc = await db.get_user(target_id)
+        if doc and doc.get("name"):
+            return str(doc["name"])
+    except Exception:
+        pass
+    return f"User {target_id}"
+
+
+async def build_admins_panel_ui(viewer_is_owner: bool = False):
+    roles_rows = []
+    try:
+        if db and db.db is not None:
+            roles_rows = await db.get_bot_roles()
+    except Exception:
+        roles_rows = []
+    db_role_map = {}
+    for row in roles_rows:
+        try:
+            uid = int(row.get("user_id"))
+        except (TypeError, ValueError):
+            continue
+        role = str(row.get("role") or "").strip().lower()
+        if role in ("owner", "admin"):
+            db_role_map[uid] = role
+
+    owner_ids = sorted(set(ENV_OWNER_IDS) | DYNAMIC_OWNERS)
+    owner_set = set(owner_ids)
+    active_env_admins = ENV_SUPER_ADMINS - REVOKED_ENV_ADMINS
+    admin_ids = sorted((active_env_admins | DYNAMIC_ADMINS) - owner_set)
+
+    lines = [
+        "👑 <b>BOT ACCESS CONTROL — OWNERS &amp; ADMINS</b>",
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬",
+        f"👑 <b>Owners ({len(owner_ids)}):</b>"
+    ]
+    if owner_ids:
+        for uid in owner_ids:
+            tag = "environment" if uid in ENV_OWNER_IDS else "bot-managed"
+            lines.append(f"• <code>{uid}</code> — {html.escape(await _role_display_name(uid))} <i>({tag})</i>")
+    else:
+        lines.append("• <i>None configured</i>")
+
+    lines.extend(["", f"🛡️ <b>Admins ({len(admin_ids)}):</b>"])
+    if admin_ids:
+        for uid in admin_ids:
+            tag = "bot-managed" if uid in DYNAMIC_ADMINS else "environment"
+            lines.append(f"• <code>{uid}</code> — {html.escape(await _role_display_name(uid))} <i>({tag})</i>")
+    else:
+        lines.append("• <i>None configured</i>")
+    if REVOKED_ENV_ADMINS:
+        disabled = ", ".join(str(uid) for uid in sorted(REVOKED_ENV_ADMINS))
+        lines.append(f"\n🚫 <b>Disabled environment admins:</b> <code>{disabled}</code>")
+
+    lines.extend([
+        "",
+        f"🧑‍💻 <b>Your role:</b> {'👑 Owner (full control)' if viewer_is_owner else '🛡️ Admin (view only)'}",
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬",
+        "<i>Bot-managed roles are saved in the database and survive restarts. Environment admins can be disabled here; the environment owner stays protected unless the Render env changes.</i>"
+    ])
+
+    buttons = []
+    if viewer_is_owner:
+        removable = []
+        for uid in owner_ids:
+            if uid in DYNAMIC_OWNERS:
+                removable.append((uid, "owner"))
+        for uid in admin_ids:
+            removable.append((uid, "admin"))
+        for uid, role in removable[:20]:
+            buttons.append([InlineKeyboardButton(
+                f"🗑️ Remove {role.upper()} {uid}",
+                callback_data=f"role_del_ask:{uid}:{role}"
+            )])
+        if len(removable) > 20:
+            lines.append("<i>More than 20 bot-managed roles: use /removeadmin or /removeowner with a user ID.</i>")
+        buttons.append([
+            InlineKeyboardButton("➕ Add Admin", callback_data="role_prompt:add_admin"),
+            InlineKeyboardButton("➕ Add Owner", callback_data="role_prompt:add_owner")
+        ])
+    buttons.append([
+        InlineKeyboardButton("🔄 Refresh", callback_data="admins_refresh"),
+        InlineKeyboardButton("❌ Close", callback_data="close_menu")
+    ])
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+async def _show_admins_panel(source, viewer_id: int):
+    text, kb = await build_admins_panel_ui(is_owner(viewer_id))
+    if isinstance(source, CallbackQuery):
+        try:
+            await source.message.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
+        except Exception:
+            pass
+    else:
+        await source.reply(text, reply_markup=kb, quote=True, disable_web_page_preview=True)
+
+
+@app.on_message(filters.command(["admins", "roles", "manageadmins"]) & filters.private & ~filters.bot)
+async def admins_command(client: Client, message: Message):
+    if not message.chat or message.chat.type != enums.ChatType.PRIVATE:
+        return
+    user_id = message.from_user.id if message.from_user else 0
+    if not is_admin(user_id):
+        return await message.reply("⛔ <b>Access Denied:</b> This command is restricted to administrators.", quote=True)
+    await _show_admins_panel(message, user_id)
+
+
+@app.on_callback_query(filters.regex(r"^admins_refresh$"))
+async def admins_refresh_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id if query.from_user else 0
+    if not is_admin(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
+    await _show_admins_panel(query, user_id)
+    await query.answer()
+
+
+@app.on_callback_query(filters.regex(r"^role_prompt:(add_admin|add_owner)$"))
+async def role_prompt_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id if query.from_user else 0
+    if not is_owner(user_id):
+        return await query.answer("⛔ Only bot owners can manage owners/admins.", show_alert=True)
+    action = query.matches[0].group(1)
+    PENDING_ROLE_ACTION[user_id] = {
+        "action": action,
+        "prompt_msg_id": query.message.id,
+        "created_at": time.time()
+    }
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="role_prompt_cancel")]])
+    try:
+        await query.message.edit_text(_role_prompt_text(action), reply_markup=kb)
+    except Exception:
+        pass
+    await query.answer()
+
+
+@app.on_callback_query(filters.regex(r"^role_prompt_cancel$"))
+async def role_prompt_cancel_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id if query.from_user else 0
+    PENDING_ROLE_ACTION.pop(user_id, None)
+    if is_admin(user_id):
+        await _show_admins_panel(query, user_id)
+    else:
+        try:
+            await query.message.edit_text("❌ <b>Role change cancelled.</b>")
+        except Exception:
+            pass
+    await query.answer("Cancelled.")
+
+
+async def _resolve_role_target(client: Client, raw_target: str):
+    raw = (raw_target or "").strip()
+    if not raw:
+        return None, None, "No user ID provided."
+    if raw.startswith("@") or (not str(raw).isdigit() and re.match(r"^[A-Za-z][A-Za-z0-9_]{3,31}$", raw)):
+        username = raw.lstrip("@")
+        if not re.match(r"^[A-Za-z][A-Za-z0-9_]{3,31}$", username):
+            return None, None, "Invalid @username format."
+        try:
+            user = await client.get_users(username)
+            return int(user.id), (getattr(user, "first_name", None) or username), None
+        except Exception:
+            return None, None, f"Could not find Telegram user {raw}. Send the numeric user ID instead."
+    if not str(raw).isdigit():
+        return None, None, "Send a positive numeric Telegram user ID (or @username)."
+    uid = int(raw)
+    if uid <= 0:
+        return None, None, "Telegram user IDs are positive numbers."
+    return uid, None, None
+
+
+async def _perform_role_add(client: Client, message: Message, action: str, raw_target: str, prompt_msg_id: int = None):
+    user_id = message.from_user.id if message.from_user else 0
+    target_id, resolved_name, err = await _resolve_role_target(client, raw_target)
+    if err:
+        return await message.reply(f"❌ <b>Invalid target:</b> {html.escape(err)}", quote=True)
+    role = "admin" if action == "add_admin" else "owner"
+    ok, msg = await promote_dynamic_role(target_id, role, added_by=user_id)
+    if not ok:
+        return await message.reply(f"⚠️ {html.escape(msg)}", quote=True)
+
+    display_name = resolved_name
+    if not display_name:
+        try:
+            doc = await db.get_user(target_id)
+            display_name = (doc or {}).get("name")
+        except Exception:
+            display_name = None
+    safe_display = html.escape(str(display_name)) if display_name else "User"
+
+    role_word = "👑 OWNER" if role == "owner" else "🛡️ ADMIN"
+    text = (
+        "✅ <b>ROLE UPDATED SUCCESSFULLY</b>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        f"👤 <b>User:</b> {safe_display}\n"
+        f"🆔 <b>User ID:</b> <code>{target_id}</code>\n"
+        f"🎖️ <b>New Role:</b> <code>{role_word}</code>\n"
+        f"👑 <b>Added By:</b> <code>{user_id}</code>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        + ("<i>This owner now has full bot control, including managing other owners/admins.</i>" if role == "owner"
+           else "<i>This admin now has full access to admin commands (botstats, logs, broadcast, kicks).</i>")
+    )
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("👑 Open Access Panel", callback_data="admins_refresh")]])
+    try:
+        if prompt_msg_id:
+            await client.delete_messages(chat_id=message.chat.id, message_ids=prompt_msg_id)
+    except Exception:
+        pass
+    try:
+        await app.send_message(
+            target_id,
+            f"🎉 <b>You have been {('promoted to BOT OWNER' if role == 'owner' else 'granted BOT ADMIN access')}!</b>\n\n"
+            "Use /help to explore commands. Admin tools are available in the bot menu.",
+            parse_mode=enums.ParseMode.HTML
+        )
+    except Exception:
+        pass
+    await message.reply(text, reply_markup=kb, quote=True)
+
+
+async def _add_role_command(client: Client, message: Message, action: str):
+    user_id = message.from_user.id if message.from_user else 0
+    if not is_owner(user_id):
+        return await message.reply("⛔ <b>Access Denied:</b> Only bot owners can add or remove owners/admins.", quote=True)
+    parts = message.text.split(maxsplit=1) if message.text else [""]
+    if len(parts) < 2 or not parts[1].strip():
+        prompt_msg = await message.reply(
+            _role_prompt_text(action),
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="role_prompt_cancel")]]),
+            quote=True
+        )
+        PENDING_ROLE_ACTION[user_id] = {"action": action, "prompt_msg_id": prompt_msg.id, "created_at": time.time()}
+        return
+    await _perform_role_add(client, message, action, parts[1].strip())
+
+
+@app.on_message(filters.command(["addadmin"]) & filters.private & ~filters.bot)
+async def add_admin_command(client: Client, message: Message):
+    await _add_role_command(client, message, "add_admin")
+
+
+@app.on_message(filters.command(["addowner"]) & filters.private & ~filters.bot)
+async def add_owner_command(client: Client, message: Message):
+    await _add_role_command(client, message, "add_owner")
+
+
+async def _remove_role_command(client: Client, message: Message, role: str):
+    user_id = message.from_user.id if message.from_user else 0
+    if not is_owner(user_id):
+        return await message.reply("⛔ <b>Access Denied:</b> Only bot owners can add or remove owners/admins.", quote=True)
+    parts = message.text.split(maxsplit=1) if message.text else [""]
+    if len(parts) < 2 or not parts[1].strip():
+        cmd = "removeadmin" if role == "admin" else "removeowner"
+        return await message.reply(
+            f"⚠️ <b>Usage:</b> <code>/{cmd} &lt;user_id | @username&gt;</code>\n\n"
+            "You can also remove bot-managed roles with the inline buttons in /admins.",
+            quote=True
+        )
+    target_id, _, err = await _resolve_role_target(client, parts[1].strip())
+    if err:
+        return await message.reply(f"❌ <b>Invalid target:</b> {html.escape(err)}", quote=True)
+    ok, msg = await demote_dynamic_role(target_id, role, actor_id=user_id)
+    if not ok:
+        return await message.reply(f"⚠️ {html.escape(msg)}", quote=True)
+    await message.reply(
+        "✅ <b>ROLE REMOVED</b>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        f"🆔 <b>User ID:</b> <code>{target_id}</code>\n"
+        f"🎖️ <b>Removed Role:</b> <code>{role.upper()}</code>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        "<i>The user no longer has this bot role. Environment-defined roles are never modified.</i>",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("👑 Open Access Panel", callback_data="admins_refresh")]]),
+        quote=True
+    )
+
+
+@app.on_message(filters.command(["removeadmin"]) & filters.private & ~filters.bot)
+async def remove_admin_command(client: Client, message: Message):
+    await _remove_role_command(client, message, "admin")
+
+
+@app.on_message(filters.command(["removeowner"]) & filters.private & ~filters.bot)
+async def remove_owner_command(client: Client, message: Message):
+    await _remove_role_command(client, message, "owner")
+
+
+@app.on_callback_query(filters.regex(r"^role_del_ask:(\d+):(owner|admin)$"))
+async def role_delete_ask_callback(client: Client, query: CallbackQuery):
+    admin_id = query.from_user.id if query.from_user else 0
+    if not is_owner(admin_id):
+        return await query.answer("⛔ Only bot owners can remove owners/admins.", show_alert=True)
+    target_id = int(query.matches[0].group(1))
+    role = query.matches[0].group(2)
+    display_name = html.escape(await _role_display_name(target_id))
+    text = (
+        f"⚠️ <b>CONFIRM REMOVE BOT {role.upper()}</b>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        f"👤 <b>User:</b> {display_name}\n"
+        f"🆔 <b>User ID:</b> <code>{target_id}</code>\n"
+        f"🎖️ <b>Role:</b> <code>{role.upper()}</code>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        f"Are you sure you want to remove this user's bot-managed {role} role?\n\n"
+        "<i>Their Telegram channels, sessions and saved data are not touched.</i>"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"✅ Yes, Remove {role.upper()}", callback_data=f"role_del_yes:{target_id}:{role}")],
+        [InlineKeyboardButton("❌ No, Cancel", callback_data="admins_refresh")]
+    ])
+    try:
+        await query.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        pass
+    await query.answer()
+
+
+@app.on_callback_query(filters.regex(r"^role_del_yes:(\d+):(owner|admin)$"))
+async def role_delete_yes_callback(client: Client, query: CallbackQuery):
+    admin_id = query.from_user.id if query.from_user else 0
+    if not is_owner(admin_id):
+        return await query.answer("⛔ Only bot owners can remove owners/admins.", show_alert=True)
+    target_id = int(query.matches[0].group(1))
+    role = query.matches[0].group(2)
+    ok, msg = await demote_dynamic_role(target_id, role, actor_id=admin_id)
+    toast = ("✅ " + msg) if ok else ("⚠️ " + msg)
+    await query.answer(toast[:190], show_alert=not ok)
+    await _show_admins_panel(query, admin_id)
+
+
+async def handle_role_prompt_input(client: Client, message: Message, pending: dict):
+    action = pending.get("action")
+    raw = (message.text or "").strip()
+    if not raw:
+        return
+    await _perform_role_add(client, message, action, raw, prompt_msg_id=pending.get("prompt_msg_id"))
 
 
         
@@ -3920,10 +4734,10 @@ async def logout(client: Client, message: Message):
     if len(accounts) > 1:
         active_acc = next((a for a in accounts if a.get('is_active')), accounts[0])
         logout_text = (
-            "🚨 <b>Logout & Account Management</b>\n\n"
+            "🚨 <b>Logout &amp; Account Management</b>\n\n"
             f"You currently have <b>{len(accounts)}</b> saved account(s).\n"
             f"🟢 <b>Active Account:</b> <b>{html.escape(active_acc.get('first_name', 'User'))}</b> (<code>{active_acc.get('phone', 'N/A')}</code>)\n\n"
-            "Choose an action:"
+            "Choose an action (you will confirm with Yes / No before anything is removed):"
         )
         logout_kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("🚪 Logout Active Account Only", callback_data="logout_act_confirm")],
@@ -3932,17 +4746,21 @@ async def logout(client: Client, message: Message):
         ])
         return await message.reply(logout_text, reply_markup=logout_kb, quote=True)
 
-    status_msg = await message.reply("📡 <b>Connecting to Telegram to terminate session...</b>", quote=True)
-    if user_id in USER_CLIENTS:
-        try: await USER_CLIENTS[user_id].stop()
-        except Exception: pass
-        USER_CLIENTS.pop(user_id, None)
-
-    await db.set_session(user_id, session=None)
-    await db.set_api_id(user_id, api_id=None)
-    await db.set_api_hash(user_id, api_hash=None)
-    await db.col.update_one({'id': int(user_id)}, {'$set': {'accounts': [], 'active_account_id': None}})
-    await status_msg.edit("✅ <b>Logout Complete!</b> ♦\nYour session has been safely disconnected and removed.")
+    acc = accounts[0]
+    confirm_text = (
+        "⚠️ <b>CONFIRM LOGOUT</b>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        f"👤 <b>Account:</b> {html.escape(str(acc.get('first_name', 'User')))}\n"
+        f"📞 <b>Phone:</b> <code>{html.escape(str(acc.get('phone', 'N/A')))}</code>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        "Are you sure you want to disconnect this Telegram session?\n\n"
+        "<i>All restricted downloads, fast copies and watchers will stop using this session until you /login again.</i>"
+    )
+    confirm_kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Yes, Logout", callback_data="logout_act_yes")],
+        [InlineKeyboardButton("❌ No, Cancel", callback_data="logout_cancel")]
+    ])
+    return await message.reply(confirm_text, reply_markup=confirm_kb, quote=True)
 
 async def build_accounts_ui(user_id: int):
     accounts = await db.get_user_accounts(user_id)
@@ -4057,14 +4875,17 @@ async def start_string_session_login(bot: Client, user_id: int):
         return await bot.send_message(user_id, "❌ <i>Login process cancelled.</i>")
 
     raw_session = prompt_msg.text.strip().replace(" ", "").replace("\n", "").replace("\r", "")
+    # The user's message contains the session credential; delete it from chat after reading.
+    try: await prompt_msg.delete()
+    except Exception: pass
     if len(raw_session) < SESSION_STRING_SIZE:
-        return await prompt_msg.reply(
+        return await bot.send_message(
+            user_id,
             "❌ <b>Invalid Session String:</b>\n"
-            "The string provided is too short. Please ensure you copied the complete Pyrogram Session String.",
-            quote=True
+            "The string provided is too short. Please ensure you copied the complete Pyrogram Session String."
         )
 
-    validating_msg = await prompt_msg.reply("🔄 <b>Connecting & verifying session with Telegram...</b>", quote=True)
+    validating_msg = await bot.send_message(user_id, "🔄 <b>Connecting &amp; verifying session with Telegram...</b>")
     temp_client = None
     login_api_id = API_ID or 6
     login_api_hash = API_HASH or "eb06d4abfb49dc3eeb1aeb98ae0f581e"
@@ -4120,7 +4941,11 @@ async def start_string_session_login(bot: Client, user_id: int):
             "💡 Use <code>/accounts</code> to view/switch sessions or <code>/logout</code> to disconnect."
         )
         try:
-            await validating_msg.edit(success_text)
+            await validating_msg.delete()
+        except Exception:
+            pass
+        try:
+            await bot.send_message(user_id, success_text, parse_mode=enums.ParseMode.HTML)
         except Exception:
             await bot.send_message(user_id, success_text)
     except Exception as e:
@@ -4268,6 +5093,7 @@ async def start_phone_login(bot: Client, user_id: int):
         return await otp_msg.reply("❌ <b>Invalid OTP format.</b> OTP must contain numbers.", quote=True)
 
     verifying_msg = await otp_msg.reply("🔄 <b>Signing in to Telegram...</b>", quote=True)
+    two_step_msg = None
     
     try:
         await client_auth.sign_in(phone_number, code.phone_code_hash, raw_code)
@@ -4293,6 +5119,10 @@ async def start_phone_login(bot: Client, user_id: int):
             return await two_step_msg.reply("❌ <b>Invalid 2FA password provided.</b> Start again with /login.", quote=True)
         except Exception as e:
             return await two_step_msg.reply(f"❌ <b>2FA Error:</b> <code>{html.escape(str(e))}</code>", quote=True)
+        else:
+            # Remove the message containing the 2FA password from chat history.
+            try: await two_step_msg.delete()
+            except Exception: pass
     except Exception as e:
         return await verifying_msg.edit(f"❌ <b>Sign-in error:</b> <code>{html.escape(str(e))}</code>")
 
@@ -4334,10 +5164,20 @@ async def start_phone_login(bot: Client, user_id: int):
         "⚡ All restricted downloads, fast copies, and watchers will now use this active session!\n"
         "💡 Use <code>/accounts</code> to view/switch sessions or <code>/logout</code> to disconnect."
     )
+    # Clean up progress / OTP prompts, then deliver the Login Done banner as a NEW message
+    # (never edit the old verification message).
+    for _cleanup_msg in (verifying_msg, status_msg, otp_msg, two_step_msg):
+        if _cleanup_msg is None:
+            continue
+        try: await _cleanup_msg.delete()
+        except Exception: pass
     try:
-        await verifying_msg.edit(success_text)
+        await bot.send_message(user_id, success_text, parse_mode=enums.ParseMode.HTML)
     except Exception:
-        await bot.send_message(user_id, success_text)
+        try:
+            await bot.send_message(user_id, success_text)
+        except Exception:
+            pass
 
 async def handle_resend_otp(bot: Client, user_id: int, status_msg: Message = None):
     login_info = PENDING_LOGINS.get(user_id)
@@ -4399,21 +5239,89 @@ async def cancel_otp_callback(client: Client, query: CallbackQuery):
     await query.message.edit_text("❌ <i>Login process cancelled.</i>")
     await query.answer("Login cancelled.")
 
-@app.on_callback_query(filters.regex(r"^login_choice_string$"))
-async def login_choice_string_cb(client: Client, query: CallbackQuery):
-    user_id = query.from_user.id
+async def _launch_login_method(client: Client, user_id: int, method: str):
+    if method == "string":
+        await start_string_session_login(client, user_id)
+    else:
+        await start_phone_login(client, user_id)
+
+
+async def _handle_login_choice(client: Client, query: CallbackQuery, method: str):
+    user_id = query.from_user.id if query.from_user else 0
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
+    if not await db.is_user_exist(user_id):
+        await db.add_user(user_id, query.from_user.first_name or "User")
+
+    accounts = await db.get_user_accounts(user_id)
+    if accounts:
+        active = next((a for a in accounts if a.get('is_active')), accounts[0])
+        method_label = "🔑 STRING SESSION" if method == "string" else "📱 PHONE + OTP"
+        confirm_text = (
+            f"⚠️ <b>CONFIRM LOGIN — {method_label}</b>\n"
+            "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+            f"🟢 <b>Currently Active:</b> <b>{html.escape(str(active.get('first_name', 'User')))}</b> "
+            f"(<code>{html.escape(str(active.get('phone', 'N/A')))}</code>)\n"
+            f"📊 <b>Saved Accounts:</b> <code>{len(accounts)}</code>\n"
+            "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+            "Logging in will add this session as a new account and make it the active one.\n"
+            "Continue with login?"
+        )
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Yes, Continue Login", callback_data=f"login_go:{method}")],
+            [InlineKeyboardButton("❌ No, Cancel", callback_data="login_cancel")]
+        ])
+        try:
+            await query.message.edit_text(confirm_text, reply_markup=kb)
+        except Exception:
+            pass
+        return await query.answer()
+
     await query.answer()
     try: await query.message.delete()
     except Exception: pass
-    await start_string_session_login(client, user_id)
+    await _launch_login_method(client, user_id, method)
+
+
+@app.on_callback_query(filters.regex(r"^login_choice_string$"))
+async def login_choice_string_cb(client: Client, query: CallbackQuery):
+    await _handle_login_choice(client, query, "string")
+
 
 @app.on_callback_query(filters.regex(r"^login_choice_phone$"))
 async def login_choice_phone_cb(client: Client, query: CallbackQuery):
-    user_id = query.from_user.id
+    await _handle_login_choice(client, query, "phone")
+
+
+@app.on_callback_query(filters.regex(r"^login_go:(string|phone)$"))
+async def login_go_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id if query.from_user else 0
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
+    method = query.matches[0].group(1)
     await query.answer()
     try: await query.message.delete()
     except Exception: pass
-    await start_phone_login(client, user_id)
+    await _launch_login_method(client, user_id, method)
+
+
+@app.on_callback_query(filters.regex(r"^login_cancel$"))
+async def login_cancel_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id if query.from_user else 0
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
+    text = (
+        "❌ <b>Login Cancelled</b>\n\n"
+        "No account was added and your current session is unchanged."
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("👥 Accounts", callback_data="acc_manage"), InlineKeyboardButton("❌ Close", callback_data="acc_close")]
+    ])
+    try:
+        await query.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        pass
+    await query.answer("Login cancelled.")
 
 @app.on_callback_query(filters.regex(r"^acc_switch:(.+)"))
 async def acc_switch_callback(client: Client, query: CallbackQuery):
@@ -4434,9 +5342,44 @@ async def acc_switch_callback(client: Client, query: CallbackQuery):
     except Exception: pass
     await query.answer(f"Switched to {switched.get('first_name', 'Account')}!", show_alert=False)
 
-@app.on_callback_query(filters.regex(r"^acc_del:(.+)"))
+@app.on_callback_query(filters.regex(r"^acc_del:(.+)$"))
 async def acc_del_callback(client: Client, query: CallbackQuery):
     user_id = query.from_user.id
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
+    acc_id = query.matches[0].group(1)
+    accounts = await db.get_user_accounts(user_id)
+    target_acc = next((a for a in accounts if str(a.get('account_id')) == str(acc_id)), None)
+    if not target_acc:
+        return await query.answer("❌ Account not found.", show_alert=True)
+
+    is_active = bool(target_acc.get('is_active', False))
+    confirm_text = (
+        "⚠️ <b>CONFIRM REMOVE SAVED ACCOUNT</b>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        f"👤 <b>Account:</b> {html.escape(str(target_acc.get('first_name', 'User')))}\n"
+        f"📞 <b>Phone:</b> <code>{html.escape(str(target_acc.get('phone', 'N/A')))}</code>\n"
+        f"🟢 <b>Active Account:</b> <code>{'YES' if is_active else 'NO'}</code>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        "This will remove this account from the bot and log it out. "
+        + ("Another saved account will become active." if is_active and len(accounts) > 1 else "You can /login again later.")
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Yes, Remove Account", callback_data=f"acc_del_yes:{acc_id}")],
+        [InlineKeyboardButton("❌ No, Cancel", callback_data="acc_manage")]
+    ])
+    try:
+        await query.message.edit_text(confirm_text, reply_markup=kb)
+    except Exception:
+        pass
+    await query.answer()
+
+
+@app.on_callback_query(filters.regex(r"^acc_del_yes:(.+)$"))
+async def acc_del_yes_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
     acc_id = query.matches[0].group(1)
     rem, new_act = await db.delete_user_account(user_id, acc_id)
     
@@ -4445,7 +5388,8 @@ async def acc_del_callback(client: Client, query: CallbackQuery):
         except Exception: pass
         USER_CLIENTS.pop(user_id, None)
     if new_act:
-        await get_user_client(user_id)
+        try: await get_user_client(user_id)
+        except Exception: pass
         
     text, markup = await build_accounts_ui(user_id)
     try: await query.message.edit_text(text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
@@ -4486,25 +5430,138 @@ async def acc_close_callback(client: Client, query: CallbackQuery):
 @app.on_callback_query(filters.regex(r"^logout_act_confirm$"))
 async def logout_act_confirm_callback(client: Client, query: CallbackQuery):
     user_id = query.from_user.id
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
     accounts = await db.get_user_accounts(user_id)
-    active_acc = next((a for a in accounts if a.get('is_active')), None)
-    if active_acc:
-        rem, new_act = await db.delete_user_account(user_id, active_acc['account_id'])
-        if user_id in USER_CLIENTS:
-            try: await USER_CLIENTS[user_id].stop()
-            except Exception: pass
-            USER_CLIENTS.pop(user_id, None)
-        if new_act:
-            await get_user_client(user_id)
-    await query.message.edit_text("✅ <b>Active account logged out successfully!</b>")
-    await query.answer("Active account logged out.")
+    if not accounts:
+        return await query.answer("ℹ️ You are not currently logged in.", show_alert=True)
+    active_acc = next((a for a in accounts if a.get('is_active')), accounts[0])
+    confirm_text = (
+        "⚠️ <b>CONFIRM LOGOUT ACTIVE ACCOUNT</b>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        f"👤 <b>Account:</b> {html.escape(str(active_acc.get('first_name', 'User')))}\n"
+        f"📞 <b>Phone:</b> <code>{html.escape(str(active_acc.get('phone', 'N/A')))}</code>\n"
+        f"📊 <b>Other Saved Accounts:</b> <code>{max(0, len(accounts) - 1)}</code>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        "Are you sure you want to log out this active account?"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Yes, Logout Active", callback_data="logout_act_yes")],
+        [InlineKeyboardButton("❌ No, Cancel", callback_data="logout_cancel")]
+    ])
+    try:
+        await query.message.edit_text(confirm_text, reply_markup=kb)
+    except Exception:
+        pass
+    await query.answer()
+
 
 @app.on_callback_query(filters.regex(r"^logout_all_confirm$"))
 async def logout_all_confirm_callback(client: Client, query: CallbackQuery):
     user_id = query.from_user.id
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
+    accounts = await db.get_user_accounts(user_id)
+    confirm_text = (
+        "⚠️ <b>CONFIRM LOGOUT ALL ACCOUNTS</b>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        f"🗑 <b>Saved Accounts to Remove:</b> <code>{len(accounts)}</code>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        "Are you sure you want to log out <b>ALL</b> saved accounts?\n\n"
+        "<i>All sessions will be disconnected and cleared from the bot.</i>"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Yes, Logout ALL", callback_data="logout_all_yes")],
+        [InlineKeyboardButton("❌ No, Cancel", callback_data="logout_cancel")]
+    ])
+    try:
+        await query.message.edit_text(confirm_text, reply_markup=kb)
+    except Exception:
+        pass
+    await query.answer()
+
+
+@app.on_callback_query(filters.regex(r"^logout_act_yes$"))
+async def logout_act_yes_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
+    accounts = await db.get_user_accounts(user_id)
+    if not accounts:
+        return await query.answer("ℹ️ You are not currently logged in.", show_alert=True)
+    active_acc = next((a for a in accounts if a.get('is_active')), accounts[0])
+    removed_name = str(active_acc.get('first_name', 'Account'))
+    rem, new_act = await db.delete_user_account(user_id, active_acc['account_id'])
+    if user_id in USER_CLIENTS:
+        try: await USER_CLIENTS[user_id].stop()
+        except Exception: pass
+        USER_CLIENTS.pop(user_id, None)
+    if new_act:
+        try: await get_user_client(user_id)
+        except Exception: pass
+
+    if new_act:
+        result_text = (
+            "✅ <b>Active Account Logged Out!</b>\n"
+            "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+            f"👤 <b>Logged Out:</b> {html.escape(removed_name)}\n"
+            f"🟢 <b>Now Active:</b> {html.escape(str(new_act.get('first_name', 'Account')))}\n"
+            f"📞 <b>Phone:</b> <code>{html.escape(str(new_act.get('phone', 'N/A')))}</code>\n"
+            f"📊 <b>Remaining Accounts:</b> <code>{len(rem)}</code>"
+        )
+    else:
+        result_text = (
+            "✅ <b>Logout Complete!</b>\n"
+            "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+            f"👤 <b>Logged Out:</b> {html.escape(removed_name)}\n"
+            "Your session has been safely disconnected and removed.\n"
+            "Connect again anytime with <code>/login</code>."
+        )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("👥 Accounts", callback_data="acc_manage"), InlineKeyboardButton("❌ Close", callback_data="acc_close")]
+    ])
+    try:
+        await query.message.edit_text(result_text, reply_markup=kb)
+    except Exception:
+        pass
+    await query.answer("Active account logged out.")
+
+
+@app.on_callback_query(filters.regex(r"^logout_all_yes$"))
+async def logout_all_yes_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
+    accounts = await db.get_user_accounts(user_id)
     await force_logout_user(user_id)
-    await query.message.edit_text("✅ <b>All accounts logged out and cleared!</b>")
+    result_text = (
+        "✅ <b>All Saved Accounts Logged Out!</b>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        f"🗑 Removed <code>{len(accounts)}</code> saved account(s) and cleared your active session.\n"
+        "Connect again anytime with <code>/login</code>."
+    )
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Close", callback_data="acc_close")]])
+    try:
+        await query.message.edit_text(result_text, reply_markup=kb)
+    except Exception:
+        pass
     await query.answer("All accounts cleared.")
+
+
+@app.on_callback_query(filters.regex(r"^logout_cancel$"))
+async def logout_cancel_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
+    text = "❌ <b>Logout Cancelled</b>\n\nYour saved session remains active."
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("👥 Accounts", callback_data="acc_manage"), InlineKeyboardButton("❌ Close", callback_data="acc_close")]
+    ])
+    try:
+        await query.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        pass
+    await query.answer("Logout cancelled.")
 
 # ==============================================================================
 # --- BROADCAST ---
@@ -4586,7 +5643,7 @@ async def watch_setup(client: Client, message: Message):
     user_id = message.from_user.id
     if not is_authorized(user_id):
         return await message.reply('⛔ <b>Access Denied:</b> You are not authorized to use this bot.', quote=True)
-    
+
     if len(message.command) < 2:
         saved_sources = await db.get_saved_channels(user_id, channel_type="source")
         if saved_sources:
@@ -4603,77 +5660,122 @@ async def watch_setup(client: Client, message: Message):
             ])
             return await message.reply(
                 "👀 <b>REAL-TIME AUTO-FORWARD WATCHER SETUP</b>\n\n"
-                "<b>Usage:</b> <code>/watch https://t.me/channel/123</code>\n"
-                "<i>(Supports Topics too: <code>/watch https://t.me/c/123/45</code>)</i>\n\n"
+                "<b>Usage:</b> <code>/watch -1001234567890</code> or <code>/watch https://t.me/channel/123</code>\n"
+                "<i>(Supports numeric IDs, @username and Topics: <code>/watch -1001234567890/45</code>)</i>\n\n"
                 "💡 <b>Save Frequent Sources:</b> Use <code>/addsourcechannel</code> to store your favourite source channels so you can start watching them with 1 tap!",
                 reply_markup=empty_kb,
                 quote=True
             )
-    
-    link_text = message.command[1]
-    
+
+    raw_watch_input = message.text.split(None, 1)[1].strip() if message.text and len(message.text.split(None, 1)) > 1 else ""
+    ref = parse_channel_reference(raw_watch_input, short_private_topic=False)
+    if ref.get("error") or not ref.get("chat_id"):
+        err_msg = ref.get("error") or "Invalid source reference."
+        return await message.reply(
+            f"❌ <b>Invalid Watch Source</b>\n{html.escape(err_msg)}\n\n"
+            "<b>Supported formats:</b>\n"
+            "• <code>/watch -1001234567890</code>\n"
+            "• <code>/watch -1001234567890 My Source Title</code>\n"
+            "• <code>/watch -1001234567890/45</code> <i>(topic)</i>\n"
+            "• <code>/watch https://t.me/c/1234567890</code>\n"
+            "• <code>/watch https://t.me/mychannelusername</code>\n"
+            "• <code>/watch @channelusername</code>",
+            quote=True
+        )
+
+    source_chat_id = ref["chat_id"]
+    source_thread_id = ref["thread_id"]
+    source_custom_title = ref["custom_title"]
+    ref_kind = ref["kind"]
+
     wait_msg = await message.reply("🔎 **Analyzing Source...**", quote=True)
-    is_restricted, status_text = await check_link_restriction(user_id, link_text)
-    
-    source_thread_id = None
+
+    resolved_title = None
+    is_forum = False
+    if ref_kind == "invite":
+        resolved_title = None
+        inv_id, inv_title, is_forum, inv_err = await resolve_invite_reference(client, user_id, source_chat_id)
+        if inv_err or not inv_id:
+            try: await wait_msg.delete()
+            except Exception: pass
+            return await message.reply(
+                f"❌ <b>Could not resolve invite source:</b> <code>{html.escape(str(inv_err or 'unknown error'))}</code>",
+                quote=True
+            )
+        source_chat_id = inv_id
+        resolved_title = inv_title
+    else:
+        canonical_id, resolved_title, is_forum, resolve_err = await resolve_telegram_chat_title(client, user_id, source_chat_id, require_channel=True)
+        if ref_kind in ("username", "public_link") and not resolved_title:
+            try: await wait_msg.delete()
+            except Exception: pass
+            return await message.reply(
+                f"❌ <b>Source Channel Not Found</b>\n\n"
+                f"Could not resolve <code>{html.escape(str(source_chat_id))}</code> on Telegram.\n"
+                "Check the @username, or use the numeric channel ID / t.me link.",
+                quote=True
+            )
+        if canonical_id:
+            source_chat_id = canonical_id
+
     # A normal post link is t.me/<chat>/<message>: the second segment is a MESSAGE id,
     # not a forum topic. Only a 3-segment chat/topic/message link carries a topic.
-    if "t.me/c/" in link_text:
-        parts = link_text.split("t.me/c/")[1].split("?")[0].strip("/").split("/")
-        if len(parts) >= 3 and parts[1].strip().isdigit():
-            source_thread_id = int(parts[1].strip())
-    elif "t.me/" in link_text:
-        parts = link_text.split("t.me/")[1].split("?")[0].strip("/").split("/")
-        if len(parts) >= 3 and parts[1].strip().isdigit():
-            source_thread_id = int(parts[1].strip())
-    
+    if resolved_title and not is_forum:
+        source_thread_id = None
+
+    if isinstance(source_chat_id, int):
+        clean_chat_num = str(abs(source_chat_id))
+        if clean_chat_num.startswith("100"):
+            clean_chat_num = clean_chat_num[3:]
+        link_text = f"https://t.me/c/{clean_chat_num}" + (f"/{source_thread_id}" if source_thread_id else "")
+    else:
+        link_text = f"https://t.me/{str(source_chat_id).lstrip('@')}"
+
+    is_restricted, status_text = await check_link_restriction(user_id, link_text)
     await wait_msg.delete()
-    
+
+    source_title = source_custom_title or resolved_title or f"Chat {source_chat_id}"
+
     PENDING_TASKS[user_id] = {
-        "mode": "WATCHER", 
+        "mode": "WATCHER",
         "link": link_text,
+        "source_chat_id": source_chat_id,
         "source_thread_id": source_thread_id,
+        "source_title": source_title,
         "is_restricted": is_restricted,
         "status": "waiting_choice"
     }
     # Auto-save source channel in background
     try:
-        clean_text_s = link_text.replace("https://", "").replace("http://", "").replace("t.me/", "").replace("c/", "")
-        clean_text_s = clean_text_s.split("-")[0].strip()
-        parts_s = clean_text_s.split("/")
-        cid_s = None
-        if "t.me/c/" in link_text or link_text.startswith("c/"):
-            cid_s = int("-100" + parts_s[0])
-        elif parts_s[0].isdigit():
-            cid_s = int("-100" + parts_s[0])
-        else:
-            cid_s = parts_s[0].lstrip("@")
-        if cid_s:
+        if source_chat_id:
             asyncio.create_task(db.save_channel(
                 user_id=user_id,
-                channel_id=cid_s,
-                channel_title=f"Chat {cid_s}",
+                channel_id=source_chat_id,
+                channel_title=source_title,
                 channel_type="source",
                 thread_id=source_thread_id
             ))
-            asyncio.create_task(auto_resolve_channel_title(client, user_id, cid_s, channel_type="source", thread_id=source_thread_id))
+            if not resolved_title and isinstance(source_chat_id, int):
+                asyncio.create_task(auto_resolve_channel_title(client, user_id, source_chat_id, channel_type="source", thread_id=source_thread_id))
     except Exception:
         pass
-    
+
     buttons = [
         [InlineKeyboardButton("📂 Send to DM (Here)", callback_data="dest_dm")],
         [InlineKeyboardButton("📢 Send to Channel/Group", callback_data="dest_custom")],
         [InlineKeyboardButton("❌ Cancel", callback_data="cancel_setup")]
     ]
-    
+
     await message.reply(
         f"👀 **Watcher Setup**\n\n"
+        f"📥 **Source:** `{source_title}` (`{source_chat_id}`)\n"
         f"{status_text}\n"
         f"{(f'🔹 **Source Topic:** `{source_thread_id}` detected!' if source_thread_id else '')}\n\n"
         "**Where should new messages go?**",
         reply_markup=InlineKeyboardMarkup(buttons),
         quote=True
     )
+
 
 @app.on_message(filters.command(["removetarget", "remove_target"]) & filters.private)
 async def remove_target_cmd(client, message):
@@ -4817,6 +5919,11 @@ async def save(client: Client, message: Message):
         try: message.continue_propagation()
         except Exception: pass
         return
+    if user_id in PENDING_ROLE_ACTION:
+        pending_role = PENDING_ROLE_ACTION.pop(user_id, None)
+        if pending_role:
+            await handle_role_prompt_input(client, message, pending_role)
+            return
     if user_id in PENDING_ADD_CHANNEL:
         pending_val = PENDING_ADD_CHANNEL.pop(user_id, None)
         if isinstance(pending_val, dict):
@@ -4987,148 +6094,203 @@ def get_channel_emoji(index: int, title: str) -> str:
     if any(k in title_lower for k in ["series", "show", "anime"]): return "🍿"
     return CHANNEL_EMOJIS[(index - 1) % len(CHANNEL_EMOJIS)]
 
-def is_destination_channel_input(raw_text: str) -> bool:
-    if not raw_text or raw_text.startswith("/"):
-        return False
-    text = raw_text.strip()
-    
-    # 1. Obvious source batch links (ranges, -all, etc.) are NEVER destinations
-    if "-all" in text.lower() or re.search(r"/\d+-\d+", text):
-        return False
+TG_USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{4,31}$")
+TG_RESERVED_USERNAMES = {
+    "joinchat", "addstickers", "addemoji", "addtheme", "setlanguage", "confirmphone",
+    "share", "proxy", "socks", "login", "invoice", "boost", "giftcode", "contact",
+    "username", "telegram", "telegramtips", "telegrampremium", "premium", "tme",
+    "channel", "channels", "group", "groups", "bot", "bots", "c", "b", "s", "iv",
+    "web", "webpage", "user", "users", "help", "faq", "blog", "apps", "api",
+}
 
-    # 2. Telegram invite links are destinations
-    if "t.me/+" in text or "t.me/joinchat/" in text:
-        return True
 
-    words = text.split()
-    first_token = words[0]
+def parse_channel_reference(raw_input: str, short_private_topic: bool = True) -> dict:
+    """Strictly parse a channel reference instead of accepting arbitrary words as usernames.
 
-    # 3. Numeric ID: -100..., -..., or pure numbers >= 5 digits, or chat_id/topic_id
-    if re.match(r"^-?\d+(?:/\d+)?$", first_token):
-        clean = first_token.split("/")[0].lstrip("-")
-        if clean.isdigit() and (len(clean) >= 5 or first_token.startswith("-100")):
-            return True
-
-    # 4. Telegram @username
-    if first_token.startswith("@") and len(first_token) > 1:
-        return True
-
-    # 5. Public channel link without message ID: https://t.me/mychannel or t.me/mychannel
-    if "t.me/" in first_token:
-        if "t.me/c/" in first_token:
-            parts = first_token.split("t.me/c/")[1].strip("/").split("/")
-            if len(parts) == 1 and parts[0].isdigit():
-                return True
-            return False
-        else:
-            parts = first_token.split("t.me/")[1].strip("/").split("/")
-            if len(parts) == 1 and parts[0] and not parts[0].isdigit():
-                return True
-            return False
-
-    # 6. Single-token username without @ (must be exactly 1 token, e.g. "my_dest_channel")
-    if len(words) == 1 and re.match(r"^[a-zA-Z][a-zA-Z0-9_]{3,31}$", first_token):
-        common_words = {
-            "http", "https", "cancel", "help", "start", "speed", "login", "logout",
-            "hello", "thanks", "thank", "please", "admin", "owner", "status", "about",
-            "watch", "ready", "close", "tasks", "stats", "reset", "clear", "error"
-        }
-        if first_token.lower() not in common_words:
-            return True
-
-    return False
-
-def parse_channel_input(raw_text: str):
-    text = (raw_text or "").strip()
+    Supported inputs:
+      -1001234567890
+      -1001234567890 My Backup Channel (optional custom title)
+      -1001234567890/45  or  -1001234567890 45 (optional forum topic id)
+      https://t.me/c/1234567890
+      https://t.me/c/1234567890/45  (topic id in add-channel mode; 3-segment post link sets None for watch)
+      https://t.me/c/1234567890/45/900 (topic/message form)
+      https://t.me/mychannelusername
+      @mychannelusername  (with optional custom title)
+      https://t.me/+invitehash / https://t.me/joinchat/...
+    Returns dict(chat_id, thread_id, custom_title, kind, error).
+    """
+    result = {"chat_id": None, "thread_id": None, "custom_title": None, "kind": None, "error": None}
+    text = (raw_input or "").strip()
     if not text:
-        return None, None, None
-    parts = text.split()
-    target_spec = parts[0].strip()
+        result["error"] = "No channel ID, link or username was provided."
+        return result
+    if text.startswith("/"):
+        result["error"] = "A command cannot be used as a channel reference."
+        return result
 
-    chat_id = None
+    parts = text.split()
+    spec = parts[0].strip()
+    rest_tokens = parts[1:]
     thread_id = None
     custom_title = None
 
-    if "t.me/c/" in target_spec:
-        clean = target_spec.split("t.me/c/")[1].strip("/")
-        segs = clean.split("/")
-        cid_str = segs[0].strip()
-        chat_id = int(f"-100{cid_str}") if not cid_str.startswith("-100") else int(cid_str)
-        # chat/message = post link; chat/topic/message = forum topic link
-        if len(segs) >= 3 and segs[1].strip().isdigit():
-            thread_id = int(segs[1].strip())
-    elif "t.me/" in target_spec:
-        clean = target_spec.split("t.me/")[1].strip("/")
-        segs = clean.split("/")
-        chat_id = segs[0].strip()
-        if not chat_id.startswith("+"):
-            chat_id = chat_id.lstrip("@")
-        if len(segs) >= 3 and segs[1].strip().isdigit():
-            thread_id = int(segs[1].strip())
-    elif "/" in target_spec:
-        segs = target_spec.split("/")
-        cid_str = segs[0].strip()
-        clean_num = cid_str.lstrip("-")
-        if clean_num.isdigit():
-            raw_num = int(cid_str)
-            if raw_num > 0 and raw_num > 10000000:
-                chat_id = int(f"-100{raw_num}")
-            elif not str(raw_num).startswith("-100"):
-                chat_id = int(f"-100{abs(raw_num)}")
-            else:
-                chat_id = raw_num
-        else:
-            chat_id = cid_str.lstrip("@")
-        if len(segs) > 1 and segs[1].strip().isdigit():
-            thread_id = int(segs[1].strip())
-    else:
-        clean_num = target_spec.lstrip("-")
-        if clean_num.isdigit():
-            raw_num = int(target_spec)
-            if raw_num > 0 and raw_num > 10000000:
-                chat_id = int(f"-100{raw_num}")
-            elif not str(raw_num).startswith("-100"):
-                chat_id = int(f"-100{abs(raw_num)}")
-            else:
-                chat_id = raw_num
-        else:
-            chat_id = target_spec.lstrip("@")
-
-    # Parse optional thread_id and custom title from subsequent tokens
-    remaining_tokens = parts[1:]
-    if remaining_tokens:
-        if thread_id is None and len(remaining_tokens) >= 1 and remaining_tokens[0].isdigit():
-            val = int(remaining_tokens[0])
-            if val < 50000000 and len(remaining_tokens) > 1:
+    def _apply_rest(allow_custom: bool = True, existing_thread=None):
+        nonlocal thread_id, custom_title
+        tokens = list(rest_tokens)
+        if existing_thread is not None:
+            thread_id = existing_thread
+        if tokens and thread_id is None and tokens[0].isdigit():
+            val = int(tokens[0])
+            if val < 50_000_000:
                 thread_id = val
-                remaining_tokens = remaining_tokens[1:]
-            elif val < 50000000 and len(remaining_tokens) == 1:
-                thread_id = val
-                remaining_tokens = []
+                tokens = tokens[1:]
+        if tokens and allow_custom:
+            cand = " ".join(tokens).strip()
+            looks_like_ref = (
+                re.match(r"^https?://", cand, re.IGNORECASE)
+                or re.match(r"^t\.me/", cand, re.IGNORECASE)
+                or re.match(r"^@[A-Za-z0-9_]+$", cand)
+                or re.match(r"^-?\d+(?:/\d+)?$", cand)
+                or cand.startswith("+")
+            )
+            if not looks_like_ref and cand:
+                custom_title = cand
 
-        if remaining_tokens:
-            cand_title = " ".join(remaining_tokens).strip()
-            is_accidental = False
-            if re.match(r"^https?://", cand_title, re.IGNORECASE):
-                is_accidental = True
-            elif re.match(r"^t\.me/", cand_title, re.IGNORECASE):
-                is_accidental = True
-            elif re.match(r"^@[a-zA-Z0-9_]+$", cand_title):
-                is_accidental = True
-            elif re.match(r"^-?\d+$", cand_title):
-                is_accidental = True
-            elif cand_title.startswith("+"):
-                is_accidental = True
+    def _finish(chat_id, kind):
+        result.update({
+            "chat_id": chat_id,
+            "thread_id": thread_id,
+            "custom_title": custom_title,
+            "kind": kind,
+            "error": None,
+        })
+        return result
 
-            if not is_accidental and cand_title:
-                custom_title = cand_title
+    link_match = re.match(r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/(?P<path>.+)$", spec, re.IGNORECASE)
+    if link_match:
+        path = link_match.group("path").split("?", 1)[0].split("#", 1)[0].strip("/")
+        segs = path.split("/") if path else []
 
-    return chat_id, thread_id, custom_title
+        # Private channel link: t.me/c/<chat>[/<topic>[/<message>]]
+        if len(segs) >= 2 and segs[0].lower() == "c":
+            chat_part = segs[1].strip()
+            if chat_part.startswith("-100"):
+                chat_digits = chat_part[4:]
+            elif chat_part.startswith("-"):
+                result["error"] = "Private channel IDs must use the -100... format (e.g. -1001234567890)."
+                return result
+            else:
+                chat_digits = chat_part
+            if not chat_digits.isdigit() or len(chat_digits) < 5:
+                result["error"] = "Invalid private channel link. Expected https://t.me/c/1234567890"
+                return result
 
-async def resolve_telegram_chat_title(client: Client, user_id: int, channel_id) -> tuple[int | str, str | None, bool, str | None]:
+            # [c, chat, topic, message] carries a topic; a two-segment /c/chat/45 is a topic
+            # only when explicitly allowed (add-channel prompt), otherwise it is a post link.
+            if len(segs) >= 4:
+                if not segs[2].isdigit():
+                    result["error"] = "Invalid topic ID in private channel link."
+                    return result
+                thread_id = int(segs[2])
+            elif short_private_topic and len(segs) == 3 and segs[2].isdigit():
+                thread_id = int(segs[2])
+            _apply_rest(allow_custom=True, existing_thread=thread_id)
+            return _finish(int(f"-100{chat_digits}"), "private_link")
+
+        # Invite links
+        if segs and (segs[0].startswith("+") or segs[0].lower() == "joinchat"):
+            if segs[0].lower() == "joinchat":
+                invite_hash = segs[1] if len(segs) > 1 else ""
+            else:
+                invite_hash = segs[0][1:]
+            if not invite_hash or not re.match(r"^[A-Za-z0-9_-]{5,}$", invite_hash):
+                result["error"] = "Invalid Telegram invite link."
+                return result
+            return _finish(f"https://t.me/+{invite_hash}", "invite")
+
+        if segs and segs[0].lower() in ("b", "s", "proxy", "socks"):
+            result["error"] = "Bot/share links are not channel references. Use a numeric channel ID, @username, or channel link."
+            return result
+
+        # Public channel link: t.me/<username>[/<topic>/<message>]
+        username = segs[0].lstrip("@") if segs else ""
+        if not TG_USERNAME_RE.match(username) or username.lower() in TG_RESERVED_USERNAMES:
+            result["error"] = "Invalid channel username in link. Expected https://t.me/mychannelusername"
+            return result
+        if len(segs) >= 3 and segs[1].isdigit():
+            thread_id = int(segs[1])
+        _apply_rest(allow_custom=True, existing_thread=thread_id)
+        return _finish(username, "public_link")
+
+    # Numeric supergroup/channel ID (with optional /topic or "topic title")
+    numeric_match = re.match(r"^(-100\d{6,})(?:/(\d{1,9}))?$", spec)
+    if numeric_match:
+        if numeric_match.group(2):
+            thread_id = int(numeric_match.group(2))
+        _apply_rest(allow_custom=True, existing_thread=thread_id)
+        return _finish(int(numeric_match.group(1)), "numeric")
+
+    # Positive raw channel id (without -100 prefix)
+    positive_match = re.match(r"^(\d{8,})(?:/(\d{1,9}))?$", spec)
+    if positive_match:
+        if positive_match.group(2):
+            thread_id = int(positive_match.group(2))
+        _apply_rest(allow_custom=True, existing_thread=thread_id)
+        return _finish(int(f"-100{positive_match.group(1)}"), "numeric")
+
+    if re.match(r"^-\d+$", spec):
+        result["error"] = "Negative IDs must be channel/supergroup IDs starting with -100 (e.g. -1001234567890)."
+        return result
+
+    # Explicit @username with optional custom title
+    if spec.startswith("@"):
+        username = spec[1:]
+        if not TG_USERNAME_RE.match(username) or username.lower() in TG_RESERVED_USERNAMES:
+            result["error"] = "Invalid username. Telegram usernames are 5-32 characters (letters, numbers, underscore) and must start with a letter."
+            return result
+        _apply_rest(allow_custom=True)
+        return _finish(username, "username")
+
+    # Bare username is accepted only as a single token (no custom title) and still must resolve on Telegram
+    if TG_USERNAME_RE.match(spec):
+        if rest_tokens:
+            result["error"] = "Use @username when adding a custom title, or send the bare username alone."
+            return result
+        if spec.lower() in TG_RESERVED_USERNAMES:
+            result["error"] = "That word is reserved by Telegram and cannot be a channel username."
+            return result
+        return _finish(spec, "username")
+
+    result["error"] = "Unrecognized format. Use a numeric ID (-100...), a t.me link, or @username."
+    return result
+
+
+def is_destination_channel_input(raw_text: str) -> bool:
+    ref = parse_channel_reference(raw_text)
+    return bool(ref.get("chat_id")) and not ref.get("error")
+
+
+def parse_channel_input(raw_text: str):
+    ref = parse_channel_reference(raw_text)
+    if ref.get("error") or not ref.get("chat_id"):
+        return None, None, None
+    return ref["chat_id"], ref["thread_id"], ref["custom_title"]
+
+def _is_channel_like_chat(chat) -> bool:
+    """True only for channels/supergroups; user or bot private chats are rejected."""
+    ctype = getattr(chat, "type", None)
+    if ctype in (enums.ChatType.CHANNEL, enums.ChatType.SUPERGROUP):
+        return True
+    if ctype is None and getattr(chat, "title", None):
+        return True
+    return False
+
+
+async def resolve_telegram_chat_title(client: Client, user_id: int, channel_id, require_channel: bool = False) -> tuple[int | str, str | None, bool, str | None]:
     """
     Resolves canonical channel ID, real Telegram title, forum status, and any error.
     Tries bot client first; if that fails, falls back to the user's connected userbot session.
+    With require_channel=True, user/bot private chats and basic groups are rejected.
     Returns: (canonical_channel_id, resolved_title, is_forum, error_reason)
     """
     norm_id = int(channel_id) if str(channel_id).lstrip('-').isdigit() else str(channel_id)
@@ -5141,11 +6303,14 @@ async def resolve_telegram_chat_title(client: Client, user_id: int, channel_id) 
     try:
         chat = await client.get_chat(norm_id)
         if chat:
-            canonical_id = chat.id
-            is_forum = getattr(chat, "is_forum", False)
-            resolved_title = chat.title or getattr(chat, "first_name", None) or (f"{getattr(chat, 'first_name', '') or ''} {getattr(chat, 'last_name', '') or ''}".strip()) or None
-            if resolved_title:
-                return canonical_id, resolved_title, is_forum, None
+            if require_channel and not _is_channel_like_chat(chat):
+                last_error = f"Bot: {norm_id} is not a channel or supergroup"
+            else:
+                canonical_id = chat.id
+                is_forum = getattr(chat, "is_forum", False)
+                resolved_title = chat.title or getattr(chat, "first_name", None) or (f"{getattr(chat, 'first_name', '') or ''} {getattr(chat, 'last_name', '') or ''}".strip()) or None
+                if resolved_title:
+                    return canonical_id, resolved_title, is_forum, None
     except Exception as e_bot:
         last_error = f"Bot: {e_bot}"
 
@@ -5155,11 +6320,14 @@ async def resolve_telegram_chat_title(client: Client, user_id: int, channel_id) 
         if user_client:
             chat = await user_client.get_chat(norm_id)
             if chat:
-                canonical_id = chat.id
-                is_forum = getattr(chat, "is_forum", False)
-                resolved_title = chat.title or getattr(chat, "first_name", None) or (f"{getattr(chat, 'first_name', '') or ''} {getattr(chat, 'last_name', '') or ''}".strip()) or None
-                if resolved_title:
-                    return canonical_id, resolved_title, is_forum, None
+                if require_channel and not _is_channel_like_chat(chat):
+                    last_error = f"{last_error or ''} | Userbot: {norm_id} is not a channel or supergroup".strip(" |")
+                else:
+                    canonical_id = chat.id
+                    is_forum = getattr(chat, "is_forum", False)
+                    resolved_title = chat.title or getattr(chat, "first_name", None) or (f"{getattr(chat, 'first_name', '') or ''} {getattr(chat, 'last_name', '') or ''}".strip()) or None
+                    if resolved_title:
+                        return canonical_id, resolved_title, is_forum, None
         else:
             has_session = await db.get_session(user_id)
             if not has_session:
@@ -5170,6 +6338,31 @@ async def resolve_telegram_chat_title(client: Client, user_id: int, channel_id) 
         last_error = f"{last_error or ''} | Userbot: {e_user}".strip(" |")
 
     return canonical_id, resolved_title, is_forum, last_error
+
+
+
+async def resolve_invite_reference(client: Client, user_id: int, invite_link: str):
+    """Resolve a t.me/+invite link by joining with the user's account.
+    Returns (chat_id, title, is_forum, error)."""
+    try:
+        user_client = await get_user_client(user_id)
+    except Exception as e:
+        return None, None, False, str(e)
+    if not user_client:
+        return None, None, False, "Invite links need an active /login account session (or use @username / numeric ID)."
+    try:
+        try:
+            chat = await user_client.join_chat(invite_link)
+        except UserAlreadyParticipant:
+            chat = await user_client.get_chat(invite_link)
+        chat_id = getattr(chat, "id", None)
+        if not chat_id:
+            return None, None, False, "Telegram did not return a channel for this invite link. Use @username or numeric ID."
+        if not _is_channel_like_chat(chat):
+            return None, None, False, "That invite is not a channel or supergroup."
+        return int(chat_id), (getattr(chat, "title", None) or f"Chat {chat_id}"), bool(getattr(chat, "is_forum", False)), None
+    except Exception as e:
+        return None, None, False, str(e)
 
 async def auto_resolve_channel_title(client: Client, user_id: int, channel_id, current_title: str = None, channel_type: str = "dest", thread_id=None, force: bool = False) -> str:
     clean_title = (current_title or "").strip()
@@ -5213,7 +6406,9 @@ def build_channel_memory_ui(saved_channels: list, page: int = 1, page_size: int 
         header = (
             f"🗑️ <b>MANAGE / DELETE SAVED {type_label} CHANNELS (Page {page}/{total_pages})</b>\n"
             "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
-            "Full channel names are listed below. Tap a number to remove that channel.\n\n"
+            "Full channel names are listed below.\n"
+            "• Tap ❌ number for single delete (asks Yes / No confirmation).\n"
+            "• Or use 🗑️ Delete ALL below (also asks Yes / No confirmation).\n\n"
         )
     elif base_mode == "view":
         header = (
@@ -5286,6 +6481,13 @@ def build_channel_memory_ui(saved_channels: list, page: int = 1, page_size: int 
         buttons.append(nav_row)
 
     if base_mode == "delete":
+        if total_channels > 0:
+            buttons.append([
+                InlineKeyboardButton(
+                    f"🗑️ Delete ALL {type_label} Channels ({total_channels})",
+                    callback_data=f"ch_promptdelall:{ch_type}"
+                )
+            ])
         buttons.append([
             InlineKeyboardButton("🔙 Back to Channel List", callback_data=f"ch_page:{page}:{ch_type}_view:{ch_type}"),
             InlineKeyboardButton("❌ Close", callback_data="ch_close")
@@ -5568,46 +6770,89 @@ async def process_custom_destination(client: Client, message: Message):
         dest_chat_id = None
         dest_thread_id = None
         custom_title = None
-        
+        ref_kind = None
+
         # 1. Forwarded message recognition (e.g. user forwarded a post from the destination channel)
         if getattr(message, "forward_from_chat", None):
             dest_chat_id = message.forward_from_chat.id
             custom_title = message.forward_from_chat.title
             dest_thread_id = getattr(message, "message_thread_id", None)
+            ref_kind = "forward"
         elif getattr(message, "forward_from", None):
             dest_chat_id = message.forward_from.id
             custom_title = getattr(message.forward_from, "first_name", None)
+            ref_kind = "forward"
         else:
             text = (message.text or message.caption or "").strip()
             if not text:
                 await message.reply("❌ Please send a valid channel ID, link, or forward a message from the destination channel.", quote=True)
                 return
-            dest_chat_id, dest_thread_id, custom_title = parse_channel_input(text)
-            
+            ref = parse_channel_reference(text)
+            if ref.get("error") or not ref.get("chat_id"):
+                err_msg = ref.get("error") or "Invalid channel reference."
+                await message.reply(
+                    f"❌ <b>Invalid Channel Input</b>\n{html.escape(err_msg)}\n\n"
+                    "<b>Valid formats:</b>\n"
+                    "• <code>-1001234567890</code>\n"
+                    "• <code>-1001234567890 My Custom Title</code>\n"
+                    "• <code>https://t.me/c/1234567890</code>\n"
+                    "• <code>https://t.me/c/1234567890/45</code>\n"
+                    "• <code>@channelusername</code>",
+                    quote=True
+                )
+                return
+            dest_chat_id = ref["chat_id"]
+            dest_thread_id = ref["thread_id"]
+            custom_title = ref["custom_title"]
+            ref_kind = ref["kind"]
+
         if not dest_chat_id:
             await message.reply("❌ Invalid format. Please send a valid channel ID (e.g. `-100...`), @username, link, or forward a message from the channel.", quote=True)
             return
 
         try:
-            canonical_chat_id, resolved_title, is_forum, resolve_error = await resolve_telegram_chat_title(client, user_id, dest_chat_id)
-            if canonical_chat_id:
-                dest_chat_id = canonical_chat_id
-            title = custom_title or resolved_title or f"Chat {dest_chat_id}"
-            if not is_forum:
-                dest_thread_id = None
+            if ref_kind == "invite":
+                inv_id, inv_title, is_forum, inv_err = await resolve_invite_reference(client, user_id, dest_chat_id)
+                if inv_err or not inv_id:
+                    await message.reply(
+                        f"❌ <b>Could not resolve invite link:</b> <code>{html.escape(str(inv_err or 'unknown error'))}</code>\n\n"
+                        "<i>Join the channel with your logged-in account or send the numeric ID / @username.</i>",
+                        quote=True
+                    )
+                    return
+                dest_chat_id = inv_id
+                resolved_title = inv_title
+                title = custom_title or resolved_title or f"Chat {dest_chat_id}"
+                if not is_forum:
+                    dest_thread_id = None
+            else:
+                canonical_chat_id, resolved_title, is_forum, resolve_error = await resolve_telegram_chat_title(client, user_id, dest_chat_id)
+                if ref_kind in ("username", "public_link") and not resolved_title:
+                    await message.reply(
+                        f"❌ <b>Destination Channel Not Found</b>\n\n"
+                        f"Could not resolve <code>{html.escape(str(dest_chat_id))}</code> on Telegram.\n"
+                        "Check the @username, or send the numeric channel ID / t.me link.",
+                        quote=True
+                    )
+                    return
+                if canonical_chat_id:
+                    dest_chat_id = canonical_chat_id
+                title = custom_title or resolved_title or f"Chat {dest_chat_id}"
+                if not is_forum:
+                    dest_thread_id = None
         except Exception as e:
             await message.reply(f"❌ **Invalid Chat ID/Link** or I am not an admin there.\nError: `{e}`", quote=True)
             return
-            
+
         wait_msg = await message.reply("🔄 **Testing destination access...**", quote=True)
         success, error_msg = await test_destination_access(client, dest_chat_id, dest_thread_id, user_id=user_id)
-        
+
         if not success:
             await wait_msg.edit(f"❌ **Setup Failed! Cannot write to destination.**\n\nPlease ensure I am an admin in `{title}` with posting permissions.\n**Error:** `{error_msg}`")
             return
-            
+
         await wait_msg.delete()
-            
+
         PENDING_TASKS[user_id]["dest_chat_id"] = dest_chat_id
         PENDING_TASKS[user_id]["dest_thread_id"] = dest_thread_id
         PENDING_TASKS[user_id]["dest_title"] = title
@@ -5628,6 +6873,7 @@ async def process_custom_destination(client: Client, message: Message):
         await ask_for_speed(message)
     except Exception as e:
         await message.reply(f"❌ Invalid format. Please send a valid link or ID.\nError: `{e}`", quote=True)
+
 
 async def ask_for_speed(message: Message):
     buttons = [
@@ -5733,35 +6979,33 @@ async def channel_memory_delete_callback(client: Client, query: CallbackQuery):
     page = int(match.group(3)) if match.group(3) else 1
     ch_type = match.group(4) or "dest"
 
+    is_source = (ch_type == "source")
+    type_label = "SOURCE" if is_source else "DESTINATION"
+
     ch = await db.get_saved_channel(user_id, channel_id, thread_id=thread_id, channel_type=ch_type)
-    title = ch.get("channel_title") if ch else f"Chat {channel_id}"
-
-    deleted = await db.delete_saved_channel(user_id, channel_id, thread_id=thread_id, channel_type=ch_type)
-    if deleted:
-        await query.answer(f"🗑️ '{title[:25]}' removed from memory!", show_alert=True)
-    else:
-        await query.answer("Channel was already removed.", show_alert=False)
-
-    saved_channels = await db.get_saved_channels(user_id, channel_type=ch_type)
-    if not saved_channels:
-        type_lbl = "SOURCE" if ch_type == "source" else "DESTINATION"
-        add_btn = InlineKeyboardButton("➕ Add Source Channel", callback_data="prompt_add_source") if ch_type == "source" else InlineKeyboardButton("➕ Add Destination Channel", callback_data="prompt_add_dest")
-        try:
-            await query.message.edit_text(
-                f"📁 <b>YOUR {type_lbl} CHANNEL MEMORY IS EMPTY</b>\n\nAll saved {type_lbl.lower()} channels have been removed from quick memory.",
-                reply_markup=InlineKeyboardMarkup([[add_btn], [InlineKeyboardButton("❌ Close", callback_data="ch_close")]])
-            )
-        except Exception:
-            pass
+    if not ch:
+        await query.answer("Channel was already removed.", show_alert=True)
         return
 
-    total_pages = max(1, math.ceil(len(saved_channels) / 10))
-    if page > total_pages: page = total_pages
-    text, markup = build_channel_memory_ui(saved_channels, page=page, mode="delete", channel_type=ch_type)
+    title = ch.get("channel_title") or f"Chat {channel_id}"
+    confirm_text = (
+        f"⚠️ <b>CONFIRM {type_label} CHANNEL DELETION</b>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        f"Are you sure you want to remove this {type_label.lower()} channel from saved memory?\n\n"
+        f"📢 <b>Channel:</b> {html.escape(str(title))}\n"
+        f"🆔 <b>ID:</b> <code>{channel_id}</code>\n"
+        f"📂 <b>Type:</b> <code>{type_label}</code>\n\n"
+        "<i>This only removes the saved quick-select entry. Your Telegram channel and existing watcher routes are not touched.</i>"
+    )
+    buttons = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Yes, Delete Channel", callback_data=f"ch_dodel:{channel_id}:{thread_id or 0}:{page}:{ch_type}")],
+        [InlineKeyboardButton("❌ No, Keep Channel", callback_data=f"ch_page:{page}:{ch_type}_delete:{ch_type}")]
+    ])
     try:
-        await query.message.edit_text(text, reply_markup=markup)
+        await query.message.edit_text(confirm_text, reply_markup=buttons)
     except Exception:
         pass
+    await query.answer()
 
 @app.on_callback_query(filters.regex(r"^ch_sel:(-?\d+):?(\d+)?"))
 async def channel_memory_select_callback(client: Client, query: CallbackQuery):
@@ -5800,6 +7044,10 @@ async def channel_memory_select_callback(client: Client, query: CallbackQuery):
     # Update use count
     await db.save_channel(user_id, channel_id, title, channel_type="dest", thread_id=thread_id)
     await ask_for_speed(query.message)
+    try:
+        await query.answer()
+    except Exception:
+        pass
 
 @app.on_callback_query(filters.regex(r"^ch_watch_sel:(-?\d+):?(\d+)?"))
 async def channel_memory_watch_select_callback(client: Client, query: CallbackQuery):
@@ -6054,6 +7302,69 @@ async def channel_memory_do_delete_callback(client: Client, query: CallbackQuery
     except Exception:
         pass
 
+@app.on_callback_query(filters.regex(r"^ch_promptdelall:(source|dest)$"))
+async def channel_memory_prompt_delete_all_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
+
+    ch_type = query.matches[0].group(1)
+    is_source = (ch_type == "source")
+    type_label = "SOURCE" if is_source else "DESTINATION"
+    saved_channels = await db.get_saved_channels(user_id, channel_type=ch_type)
+    total = len(saved_channels)
+    if total == 0:
+        return await query.answer(f"No saved {type_label.lower()} channels to delete.", show_alert=True)
+
+    confirm_text = (
+        f"⚠️ <b>CONFIRM DELETE ALL SAVED {type_label} CHANNELS</b>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        f"Are you sure you want to remove <b>ALL {total}</b> saved {type_label.lower()} channel(s) from quick-select memory?\n\n"
+        "• Every saved entry of this type will be deleted\n"
+        "• Your Telegram channels themselves are not touched\n"
+        "• Existing watcher routes are not removed\n\n"
+        "<i>This action cannot be undone from the bot.</i>"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"✅ Yes, Delete ALL {total} {type_label} Channels", callback_data=f"ch_dodelall:{ch_type}")],
+        [InlineKeyboardButton("❌ No, Cancel", callback_data=f"ch_page:1:{ch_type}_delete:{ch_type}")]
+    ])
+    try:
+        await query.message.edit_text(confirm_text, reply_markup=kb)
+    except Exception:
+        pass
+    await query.answer()
+
+
+@app.on_callback_query(filters.regex(r"^ch_dodelall:(source|dest)$"))
+async def channel_memory_do_delete_all_callback(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id
+    if not is_authorized(user_id):
+        return await query.answer("⛔ Access Denied.", show_alert=True)
+
+    ch_type = query.matches[0].group(1)
+    is_source = (ch_type == "source")
+    type_label = "SOURCE" if is_source else "DESTINATION"
+    deleted_count = await db.delete_all_saved_channels(user_id, channel_type=ch_type)
+
+    result_text = (
+        f"🗑️ <b>SAVED {type_label} MEMORY PURGED</b>\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        f"✅ Removed <code>{deleted_count}</code> saved {type_label.lower()} channel(s) from quick-select memory.\n\n"
+        "<i>Your Telegram channels and active watcher routes were not touched.</i>"
+    )
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📋 View Saved Channels", callback_data=f"ch_page:1:{ch_type}_view:{ch_type}"),
+            InlineKeyboardButton("❌ Close", callback_data="ch_close")
+        ]
+    ])
+    try:
+        await query.message.edit_text(result_text, reply_markup=kb)
+    except Exception:
+        pass
+    await query.answer(f"🗑️ Deleted {deleted_count} saved {type_label.lower()} channel(s).")
+
 @app.on_callback_query(filters.regex(r"^ch_close$"))
 async def channel_memory_close_callback(client: Client, query: CallbackQuery):
     try:
@@ -6158,7 +7469,12 @@ async def legacy_saved_channels_command(client: Client, message: Message):
 
 async def process_add_channel_submission(client: Client, message: Message, raw_input: str, prompt_msg_id: int = None, channel_type: str = "dest"):
     user_id = message.from_user.id
-    target_chat_id, dest_thread_id, custom_title = parse_channel_input(raw_input)
+    ref = parse_channel_reference(raw_input)
+    target_chat_id = ref.get("chat_id")
+    dest_thread_id = ref.get("thread_id")
+    custom_title = ref.get("custom_title")
+    ref_kind = ref.get("kind")
+    input_error = ref.get("error")
     ch_type = str(channel_type or "dest").lower()
     is_source = (ch_type == "source")
     type_label = "SOURCE" if is_source else "DESTINATION"
@@ -6167,19 +7483,25 @@ async def process_add_channel_submission(client: Client, message: Message, raw_i
         target_chat_id = message.forward_from_chat.id
         custom_title = message.forward_from_chat.title
         dest_thread_id = getattr(message, "message_thread_id", None)
+        ref_kind = "forward"
+        input_error = None
     elif not target_chat_id and getattr(message, "forward_from", None):
         target_chat_id = message.forward_from.id
         custom_title = getattr(message.forward_from, "first_name", None)
+        ref_kind = "forward"
+        input_error = None
 
     if not target_chat_id:
         cmd_example = "/addsourcechannel" if is_source else "/adddestinationchannel"
+        reason = f"\n<b>Reason:</b> {html.escape(input_error)}" if input_error else ""
         return await message.reply(
-            f"❌ <b>Invalid Channel Input</b>\n\n"
+            f"❌ <b>Invalid Channel Input</b>{reason}\n\n"
             f"Please provide a valid channel ID (e.g. <code>-100xxxxxxxxxx</code>), @username, or link.\n\n"
             f"<b>Examples:</b>\n"
             f"• <code>{cmd_example} -1001234567890</code>\n"
             f"• <code>{cmd_example} -1001234567890 My Custom Name</code>\n"
             f"• <code>https://t.me/c/1234567890</code>\n"
+            f"• <code>https://t.me/c/1234567890/45</code>\n"
             f"• <code>@channelusername</code>",
             quote=True
         )
@@ -6187,7 +7509,21 @@ async def process_add_channel_submission(client: Client, message: Message, raw_i
     status_msg = await message.reply(f"🔄 <b>Auto-detecting {type_label.lower()} channel details...</b>", quote=True)
 
     # 1. Auto-recognize channel title and details
-    canonical_chat_id, resolved_title, is_forum, resolve_error = await resolve_telegram_chat_title(client, user_id, target_chat_id)
+    if ref_kind == "invite":
+        canonical_chat_id, resolved_title, is_forum, resolve_error = await resolve_invite_reference(client, user_id, target_chat_id)
+    else:
+        canonical_chat_id, resolved_title, is_forum, resolve_error = await resolve_telegram_chat_title(client, user_id, target_chat_id, require_channel=True)
+
+    # Usernames / public links / invites must resolve on Telegram before saving; otherwise
+    # arbitrary words would be stored as garbage channels.
+    if ref_kind in ("username", "public_link", "invite") and not resolved_title:
+        return await status_msg.edit(
+            f"❌ <b>Channel Not Found on Telegram</b>\n\n"
+            f"Could not resolve <code>{html.escape(str(target_chat_id))}</code>."
+            + (f"\n<b>Details:</b> <code>{html.escape(str(resolve_error)[:200])}</code>" if resolve_error else "")
+            + "\n\n<b>Fix:</b> Check the @username spelling, use the numeric channel ID, or paste a t.me link."
+        )
+
     if canonical_chat_id:
         target_chat_id = canonical_chat_id
     if not is_forum:
@@ -6314,6 +7650,7 @@ async def process_add_channel_submission(client: Client, message: Message, raw_i
             await client.delete_messages(chat_id=message.chat.id, message_ids=prompt_msg_id)
         except Exception:
             pass
+
 
 @app.on_message(filters.command(["addsourcechannel", "addsource", "savesourcechannel", "savesource"]) & filters.private)
 async def add_source_channel_command(client: Client, message: Message):
@@ -6581,9 +7918,9 @@ async def finalize_watcher_setup(client, message, data, delay, user_id=None):
         user_id = message.from_user.id if message.from_user else None
     if not user_id:
         return 
-    src_link = data['link']
-    source_id = None
-    source_title = "Unknown Source"
+    src_link = data.get('link') or ''
+    source_id = data.get('source_chat_id')
+    source_title = data.get('source_title') or "Unknown Source"
     source_chat = None
     
     user_session = await db.get_session(user_id)
@@ -6620,21 +7957,30 @@ async def finalize_watcher_setup(client, message, data, delay, user_id=None):
     user_client = USER_CLIENTS[user_id]
     try:
         join_target = None
-        if "t.me/c/" in src_link:
-            chat_str = src_link.split("t.me/c/")[1].split("/")[0]
-            source_id = int("-100" + chat_str)
-            join_target = source_id
-            try:
-                source_chat = await user_client.get_chat(source_id)
-                source_title = source_chat.title or str(source_id)
-            except Exception:
-                source_title = str(source_id)
-        else:
-            username = src_link.replace("https://", "").replace("http://", "").replace("t.me/", "").split("/")[0]
+        if source_id is None:
+            # Legacy pending task without pre-parsed source: parse the stored link.
+            legacy_ref = parse_channel_reference(src_link, short_private_topic=False)
+            if legacy_ref.get("error") or not legacy_ref.get("chat_id"):
+                return await message.reply(
+                    f"❌ **Could not read source reference.**\nError: `{legacy_ref.get('error')}`"
+                )
+            source_id = legacy_ref["chat_id"]
+            if not data.get('source_thread_id'):
+                data['source_thread_id'] = legacy_ref.get("thread_id")
+
+        if isinstance(source_id, str):
+            username = source_id.lstrip("@")
             source_chat = await user_client.get_chat(username)
             source_id = source_chat.id
-            source_title = source_chat.title or str(source_id)
-            join_target = username 
+            if not source_title or source_title.startswith(("Chat ", "[Unresolved]")):
+                source_title = source_chat.title or str(source_id)
+            join_target = username
+        else:
+            source_id = int(source_id)
+            source_chat = await user_client.get_chat(source_id)
+            if not source_title or source_title.startswith(("Chat ", "[Unresolved]")):
+                source_title = (source_chat.title or str(source_id))
+            join_target = source_id
             
         try: 
             await user_client.join_chat(join_target)
@@ -6772,6 +8118,78 @@ async def send_log(text: str):
         print(f"⚠️ [send_log] LOG_CHANNEL FloodWait: Pausing Telegram channel logging for {fw.value}s.")
     except Exception as e:
         print(f"❌ Failed to send log to Telegram: {e} | LOG_CHANNEL: '{LOG_CHANNEL}'. Please ensure Bot is an ADMIN in LOG_CHANNEL and ID has -100 prefix.")
+
+
+def build_restart_notice(now=None, kind: str = "restart", detail: str = None) -> str:
+    """Styled startup / crash banner with local time (HH:MM:SS) and date (DD/MM/YYYY)."""
+    now = now or datetime.datetime.now()
+    time_str = now.strftime("%H:%M:%S")
+    date_str = now.strftime("%d/%m/%Y")
+    if kind == "crash":
+        heading = "╔════❰ 🚨 ʙᴏᴛ ᴄʀᴀsʜᴇᴅ ❱═❍⊱❁۪۪"
+        footer = "╚════❰ ⚠️ sʏsᴛᴇᴍ ɴᴏᴛɪᴄᴇ ❱══❍⊱❁۪۪"
+        text = (
+            f"{heading}\n"
+            "║╭━━━━━━━━━━━━━━━➣\n"
+            f"║┣⪼ 🕒 Crash Time: {time_str}\n"
+            f"║┣⪼ 📅 Date: {date_str}\n"
+            "║┣⪼ 🔴 Status: CRASHED\n"
+            "║╰━━━━━━━━━━━━━━━➣\n"
+            f"{footer}\n\n"
+            "⚠️ The bot process stopped unexpectedly. Please check the logs and restart the service."
+        )
+        if detail:
+            text += f"\n\n<code>{html.escape(str(detail)[:300])}</code>"
+        return text
+
+    uptime = int(max(0, time.time() - BOT_START_TIME))
+    heading = "╔════❰ 🔄 ʙᴏᴛ ʀᴇsᴛᴀʀᴛᴇᴅ ❱═❍⊱❁۪۪"
+    footer = "╚════❰ ⚡ ʟᴜᴄɪғᴇʀ sʏsᴛᴇᴍ ❱══❍⊱❁۪۪"
+    return (
+        f"{heading}\n"
+        "║╭━━━━━━━━━━━━━━━➣\n"
+        f"║┣⪼ 🕒 Restart Time: {time_str}\n"
+        f"║┣⪼ 📅 Date: {date_str}\n"
+        "║┣⪼ 🟢 Status: ONLINE &amp; ACTIVE\n"
+        f"║┣⪼ ⚙️ Uptime: {get_readable_time(uptime)}\n"
+        "║╰━━━━━━━━━━━━━━━➣\n"
+        f"{footer}\n\n"
+        "🎉 Bot is back online — watchers &amp; forwarding services are active!"
+    )
+
+
+def _restart_notice_recipients():
+    recipients = set(ENV_OWNER_IDS) | set(DYNAMIC_OWNERS)
+    if not recipients:
+        recipients |= set(SUPER_ADMINS)
+    recipients.discard(0)
+    return recipients
+
+
+async def send_restart_notice(kind: str = "restart", detail: str = None):
+    """Send the restart/crash banner to LOG_CHANNEL and the owner's chat with the bot."""
+    text = build_restart_notice(kind=kind, detail=detail)
+    print(f"[SYSTEM NOTICE] {kind}: sent to log channel / owners")
+
+    if LOG_CHANNEL:
+        try:
+            chat_id, topic_id = parse_log_channel(LOG_CHANNEL)
+            if chat_id:
+                kwargs = {"parse_mode": enums.ParseMode.HTML}
+                if topic_id:
+                    kwargs["reply_to_message_id"] = topic_id
+                await asyncio.wait_for(app.send_message(chat_id, text, **kwargs), timeout=10)
+        except Exception as e:
+            print(f"⚠️ [SYSTEM NOTICE] LOG_CHANNEL send failed: {e}")
+
+    for uid in sorted(_restart_notice_recipients()):
+        try:
+            await asyncio.wait_for(
+                app.send_message(uid, text, parse_mode=enums.ParseMode.HTML),
+                timeout=10
+            )
+        except Exception as e:
+            print(f"⚠️ [SYSTEM NOTICE] Owner DM to {uid} failed: {e}")
 
 DEFAULT_DISK_HEADROOM = 1536 * 1024 * 1024
 
@@ -8077,7 +9495,7 @@ async def view_thumb_callback(client: Client, query: CallbackQuery):
 
 
 # ==============================================================================
-# --- FEATURE 10: ANALYTICS & HEALTH DASHBOARD (/channelstats & /mywatchers) ---
+# --- FEATURE 10: ANALYTICS & HEALTH DASHBOARD (/channelstats; /mywatchers removed — use /watchers) ---
 # ==============================================================================
 
 async def build_channel_stats_ui(user_id: int, user_first_name: str = "User"):
@@ -8277,13 +9695,6 @@ async def channel_stats_command(client: Client, message: Message):
 
     text, markup = await build_channel_stats_ui(user_id, message.from_user.first_name)
     await message.reply(text, reply_markup=markup, quote=True, parse_mode=enums.ParseMode.HTML)
-
-@app.on_message(filters.command(["mywatchers"]) & filters.private & ~filters.bot)
-async def my_watchers_command(client: Client, message: Message):
-    user_id = message.from_user.id
-    if not is_authorized(user_id):
-        return await message.reply("⛔ Access Denied.", quote=True)
-    await list_watchers(client, message)
 
 @app.on_callback_query(filters.regex(r"^refresh_stats_ui$"))
 async def refresh_stats_callback(client: Client, query: CallbackQuery):
@@ -8897,14 +10308,18 @@ async def register_bot_commands(bot_client: Client) -> bool:
             BotCommand("viewthumb", "👀 View Saved Thumbnail"),
             BotCommand("delthumb", "🗑️ Delete Custom Thumbnail"),
             BotCommand("channelstats", "📊 Live Stats & Telemetry"),
-            BotCommand("watchstats", "📊 Channel Intelligence Stats"),
-            BotCommand("mywatchers", "👀 Quick View Active Watchers")
+            BotCommand("watchstats", "📊 Channel Intelligence Stats")
         ]
 
         admin_commands = public_commands + [
             BotCommand("broadcast", "🗞 Broadcast Message"),
             BotCommand("botstats", "🔎 Check User Stats"),
             BotCommand("kickuser", "🚪 Logout / Kick User Session"),
+            BotCommand("admins", "👑 Manage Bot Owners & Admins"),
+            BotCommand("addadmin", "➕ Add Bot Admin"),
+            BotCommand("removeadmin", "➖ Remove Bot Admin"),
+            BotCommand("addowner", "👑 Add Bot Owner"),
+            BotCommand("removeowner", "👑 Remove Bot Owner"),
             BotCommand("status", "🦥 Check System Status"),
             BotCommand("log", "📄 Fetch Bot Logs"),
             BotCommand("setcommands", "🔄 Refresh Telegram Bot Commands")
@@ -8926,20 +10341,23 @@ async def register_bot_commands(bot_client: Client) -> bool:
         print(f"[Register Commands Notice]: {e}")
         return False
 
-async def main():
-    global USER_CLIENTS
+async def _run_bot_body():
+    global USER_CLIENTS, BOT_RUNTIME_STARTED
     
     await cleanup_startup()
     asyncio.create_task(cleanup_watchdog())
 
     await app.start()
+    BOT_RUNTIME_STARTED = True
     print("🤖 Bot Started")
     try:
         await db.init_indexes()
     except Exception as e:
         print(f"⚠️ [STARTUP] Database index initialisation failed: {e}")
     
+    await load_dynamic_roles()
     await register_bot_commands(app)
+    await send_restart_notice("restart")
     
     active_watcher_users = set()
     cursor = await db.get_all_watchers()
@@ -9022,5 +10440,28 @@ async def main():
         try: await client.stop()
         except Exception: pass
         
+
+
+async def main():
+    try:
+        await _run_bot_body()
+    except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
+        pass
+    except BaseException as exc:
+        traceback.print_exc()
+        if BOT_RUNTIME_STARTED:
+            try:
+                await asyncio.wait_for(send_restart_notice("crash", detail=str(exc)), timeout=30)
+            except Exception:
+                pass
+        raise
+    finally:
+        try: await app.stop()
+        except Exception: pass
+        for uid, client in list(USER_CLIENTS.items()):
+            try: await client.stop()
+            except Exception: pass
+
+
 if __name__ == "__main__":
     app.run(main())
