@@ -330,3 +330,11 @@ Comprehensive code audit conducted by Senior Software Engineer and Code Auditor.
 - **Scope:** Applied to all 3 sibling repos independently; each repo's caption/renaming logic and its own GitHub/GitLab remotes were kept separate. The global caption rules repo-sync feature remains Restrict-main only.
 - **Tests actually run:** `python -m py_compile restrict_bot.py` passed; `pytest tests -q` → **179 passed (94 forwarder + 85 flow)** on 2026-12-21.
 - **Not verified:** live Telegram menu refresh and Render deployment; operator must redeploy each service, send `/setcommands`, and reopen the chat.
+
+## Command menu refresh & quoted env parsing fix (2026-12-21)
+
+- **Why:** Telegram was not showing the newly added commands; Render env values pasted as `ADMINS="111 222"` / quoted `DB_URI` were parsed literally, so admin IDs could be empty and admin-scoped menus were never registered.
+- **Fix:** `_parse_env_ids()` and `OWNER_ID` parsing now strip surrounding quotes/brackets and accept comma/space/semicolon-separated IDs. `/setcommands` moved into the default `public_commands` list so it is always visible to authorized users; admin-only commands (`/admins`, `/addadmin`, `/removeadmin`, `/addowner`, `/removeowner`) remain in the per-admin chat scope.
+- **Repo isolation:** each repo keeps its own renaming/caption logic and its own GitHub/GitLab push remotes; the repo-synced `global_caption_rules.json` feature remains Restrict-main-only. No feature logic was copied between repos in this fix.
+- **Tests actually run:** `python -m py_compile restrict_bot.py` passed; `pytest tests -q` → **179 passed** on 2026-12-21.
+- **Next action:** redeploy all services from their own repo, remove quotes from Render env values, add `OWNER_ID`, then send `/setcommands` and reopen the chat to refresh Telegram's command cache.
