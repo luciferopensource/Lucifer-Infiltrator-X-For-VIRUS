@@ -1229,3 +1229,9 @@ def test_new_watcher_and_renaming_callbacks_route_to_handlers():
             if found:
                 break
         assert found == handler_name, data
+
+def test_parse_env_ids_accepts_quoted_and_space_separated_values(monkeypatch):
+    monkeypatch.setenv("TEST_ENV_IDS", '"111 222"')
+    assert rb._parse_env_ids("TEST_ENV_IDS") == [111, 222]
+    monkeypatch.setenv("TEST_ENV_IDS", "[333, 444]")
+    assert rb._parse_env_ids("TEST_ENV_IDS") == [333, 444]

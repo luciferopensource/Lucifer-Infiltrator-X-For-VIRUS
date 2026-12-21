@@ -322,3 +322,11 @@ Comprehensive code audit conducted by Senior Software Engineer and Code Auditor.
 - **Tests actually run:** `python -m py_compile restrict_bot.py` passed; `pytest tests -q` → **178 passed (94 existing forwarder + 84 flow tests)** on 2026-12-21.
 - **Not verified:** live Telegram rendering of the new inline prompts/callbacks, Render deployment, and real MongoDB writes were not executed; only mocked/fake DB tests ran.
 - **Next action:** redeploy, run `/setcommands`, open `/watchers` to check copied stats/edit buttons, and try `/addreplace` end-to-end.
+
+## Command menu visibility and quoted env values fix (2026-12-21)
+
+- **Issue:** New Telegram commands were not appearing in the bot menu after Render deployments where env values were pasted with quotes (e.g. `ADMINS="111 222"`). `_parse_env_ids` rejected quoted tokens as non-numeric, so admin/sudo sets could be empty and admin-scoped commands were never registered for the owner. Telegram also caches per-chat command menus until `/setcommands` or a restart.
+- **Fix:** Added `_clean_env_token()` and made `_parse_env_ids` / `OWNER_ID` parsing accept quoted, space/comma/semicolon-separated and bracketed values. Moved `BotCommand("setcommands", ...)` into `public_commands` so the refresh command is always visible in the default menu even before admin scopes sync; admin commands (`/admins`, `/addadmin`, `/removeadmin`, `/addowner`, `/removeowner`) remain in the admin scope and are registered for all `SUPER_ADMINS` at startup and after role changes.
+- **Scope:** Applied to all 3 sibling repos independently; each repo's caption/renaming logic and its own GitHub/GitLab remotes were kept separate. The global caption rules repo-sync feature remains Restrict-main only.
+- **Tests actually run:** `python -m py_compile restrict_bot.py` passed; `pytest tests -q` → **179 passed (94 forwarder + 85 flow)** on 2026-12-21.
+- **Not verified:** live Telegram menu refresh and Render deployment; operator must redeploy each service, send `/setcommands`, and reopen the chat.

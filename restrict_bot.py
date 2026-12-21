@@ -138,16 +138,25 @@ except ValueError:
     BOT_TIMEZONE_OFFSET_MINUTES = 330
 
 # --- AUTHORIZATION & ADMIN CONFIGURATION ---
+def _clean_env_token(value):
+    return str(value or "").strip().strip('"').strip("'").strip()
+
+
 def _parse_env_ids(*keys):
     found = []
     for k in keys:
         for lookup in (k, k.lower(), k.upper()):
-            raw = os.environ.get(lookup, "").strip()
+            raw = _clean_env_token(os.environ.get(lookup, ""))
+            if raw.startswith("[") and raw.endswith("]"):
+                raw = raw[1:-1]
             if raw:
-                found.extend([int(x) for x in re.split(r'[,;\s]+', raw) if x.strip().isdigit()])
+                for token in re.split(r'[,;\s]+', raw):
+                    token = _clean_env_token(token)
+                    if token.isdigit():
+                        found.append(int(token))
     return list(dict.fromkeys(found))
 
-owner_str = os.environ.get("OWNER_ID", "").strip() or os.environ.get("OWNER", "").strip() or os.environ.get("owner_id", "").strip() or os.environ.get("owner", "").strip()
+owner_str = _clean_env_token(os.environ.get("OWNER_ID", "")) or _clean_env_token(os.environ.get("OWNER", "")) or _clean_env_token(os.environ.get("owner_id", "")) or _clean_env_token(os.environ.get("owner", ""))
 OWNER_ID = int(owner_str) if owner_str.isdigit() else 0
 
 ADMINS = _parse_env_ids("ADMINS", "ADMIN", "ADMIN_ID", "ADMIN_IDS")
@@ -11064,7 +11073,8 @@ async def register_bot_commands(bot_client: Client) -> bool:
             BotCommand("viewthumb", "👀 View Saved Thumbnail"),
             BotCommand("delthumb", "🗑️ Delete Custom Thumbnail"),
             BotCommand("channelstats", "📊 Live Stats & Telemetry"),
-            BotCommand("watchstats", "📊 Channel Intelligence Stats")
+            BotCommand("watchstats", "📊 Channel Intelligence Stats"),
+            BotCommand("setcommands", "🔄 Refresh Telegram Bot Commands")
         ]
 
         admin_commands = public_commands + [
@@ -11077,8 +11087,7 @@ async def register_bot_commands(bot_client: Client) -> bool:
             BotCommand("addowner", "👑 Add Bot Owner"),
             BotCommand("removeowner", "👑 Remove Bot Owner"),
             BotCommand("status", "🦥 Check System Status"),
-            BotCommand("log", "📄 Fetch Bot Logs"),
-            BotCommand("setcommands", "🔄 Refresh Telegram Bot Commands")
+            BotCommand("log", "📄 Fetch Bot Logs")
         ]
 
         await bot_client.set_bot_commands(public_commands, scope=BotCommandScopeDefault())
