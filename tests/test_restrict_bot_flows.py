@@ -1048,11 +1048,15 @@ class TestWatcherStatsAndPageSizing:
             "targets": [{"dest_id": -100999888, "dest_thread": None, "dest_title": "Dest One"}],
         }]
         text, markup = asyncio.run(rb.build_watchers_page_ui(watchers, page=0))
+        assert text.count("<blockquote>") == 1
+        assert "🎛 Filters: Video" in text
+        assert "• Dest One" in text
+        assert "<code>-100999888</code>" in text
         assert "<code>4</code>/page" in text
-        assert "Today Copied: <code>4</code>" in text
-        assert "Weekly Copied: <code>11</code>" in text
-        assert "Monthly Copied: <code>25</code>" in text
-        assert "Lifetime Copied: <code>77</code>" in text
+        assert "Today: <code>4</code>" in text
+        assert "Week: <code>11</code>" in text
+        assert "Month: <code>25</code>" in text
+        assert "Lifetime: <code>77</code>" in text
         callbacks = _callbacks(markup)
         assert "watchers_edit:timing:0:0:0" in callbacks
         assert "watchers_edit:source:0:0:0" in callbacks

@@ -338,3 +338,10 @@ Comprehensive code audit conducted by Senior Software Engineer and Code Auditor.
 - **Repo isolation:** each repo keeps its own renaming/caption logic and its own GitHub/GitLab push remotes; the repo-synced `global_caption_rules.json` feature remains Restrict-main-only. No feature logic was copied between repos in this fix.
 - **Tests actually run:** `python -m py_compile restrict_bot.py` passed; `pytest tests -q` → **179 passed** on 2026-12-21.
 - **Next action:** redeploy all services from their own repo, remove quotes from Render env values, add `OWNER_ID`, then send `/setcommands` and reopen the chat to refresh Telegram's command cache.
+
+## Watchers card layout — device-safe redesign (2026-12-22)
+
+- **Issue:** The watcher list used long joined lines which wrapped badly on narrow Telegram mobile screens and lost visual grouping.
+- **Change:** Ported the Restrict-main mobile-safe layout only (`build_watchers_page_ui` + `_watcher_wrap_items` + `_WATCHER_MEDIA_SHORT`); each watcher is now an HTML `<blockquote>` card with short predictable lines, pre-wrapped filter/format labels (28 chars; compact `Doc`/`GIF`/`Round`), destination ID on its own line, two-line 2×2 copied stats (`Today / Week`, `Month / Lifetime`) and compact edit buttons. Adaptive 4→3→2→1 page sizing unchanged. Caption/renaming/branding logic and repo-sync behavior were not changed.
+- **Tests actually run:** `python -m py_compile restrict_bot.py` passed; `pytest tests -q` → **179 passed** on 2026-12-22.
+- **Not verified:** live Telegram mobile rendering; HTML `<blockquote>` is supported by Telegram Bot API and existing HTML parse-mode calls.

@@ -3485,6 +3485,39 @@ def _watcher_targets_list(w):
     return targets
 
 
+_WATCHER_MEDIA_SHORT = {
+    "Video": "Video",
+    "Document": "Doc",
+    "Text": "Text",
+    "Audio": "Audio",
+    "Photo": "Photo",
+    "Voice": "Voice",
+    "Animation": "GIF",
+    "Sticker": "Sticker",
+    "VideoNote": "Round",
+    "All Media": "All Media",
+}
+
+
+def _watcher_wrap_items(items, max_len=28):
+    """Split short labels into device-friendly lines without ugly mid-word wraps."""
+    lines = []
+    current = ""
+    for item in items:
+        item = str(item).strip()
+        if not item:
+            continue
+        candidate = f"{current}, {item}" if current else item
+        if current and len(candidate) > max_len:
+            lines.append(current)
+            current = item
+        else:
+            current = candidate
+    if current:
+        lines.append(current)
+    return lines or ["Default"]
+
+
 async def build_watchers_page_ui(user_watchers, page=0, is_admin_view=False):
     total = len(user_watchers)
     admin_flag = 1 if is_admin_view else 0
@@ -3515,25 +3548,30 @@ async def build_watchers_page_ui(user_watchers, page=0, is_admin_view=False):
         end_idx = min(start_idx + page_size, total)
         page_items = user_watchers[start_idx:end_idx]
 
-        title = "📊 <b>Global Surveillance Mappings (Admin View):</b>\n\n" if is_admin_view else "📊 <b>Your Active Surveillance Channels (Watchers):</b>\n\n"
+        title = (
+            "🛡️ <b>Global Watchers — Admin View</b>\n\n"
+            if is_admin_view
+            else "🛰️ <b>Active Watchers</b>\n\n"
+        )
         text = title
-        text += f"📑 <b>Page:</b> <code>{page_num + 1}/{total_pages}</code> • Total Watchers: <code>{total}</code> • <code>{page_size}</code>/page\n"
-        text += "─────────────────────────\n\n"
+        text += (
+            f"📑 Page <code>{page_num + 1}/{total_pages}</code>  •  "
+            f"Total <code>{total}</code>  •  <code>{page_size}</code>/page\n\n"
+        )
 
         for rel_idx, w in enumerate(page_items):
             idx = start_idx + rel_idx + 1
             src_id = w.get('source_id')
             src_thread = w.get('source_thread')
             src_display = w.get('source_title') or str(src_id)
-            th_info = f" (Topic: {src_thread})" if src_thread else ""
 
             targets = _watcher_targets_list(w)
-            filters_list = w.get('allowed_types', ['All Media'])
-            flt_str = ", ".join(filters_list)
-            fmts = w.get('text_format', [])
-            fmt_str = ", ".join(fmts) if fmts else "Default"
+            filters_list = w.get('allowed_types', ['All Media']) or ['All Media']
+            flt_labels = [_WATCHER_MEDIA_SHORT.get(str(x), str(x)) for x in filters_list]
+            flt_lines = _watcher_wrap_items(flt_labels, 28)
+            fmts = w.get('text_format', []) or ["Default"]
+            fmt_lines = _watcher_wrap_items(fmts, 28)
             delay_val = w.get('delay', 0)
-            owner_info = f" | 👤 <code>{w.get('user_id')}</code>" if is_admin_view else ""
 
             try:
                 w_owner = int(w.get("user_id") or 0)
@@ -3546,22 +3584,32 @@ async def build_watchers_page_ui(user_watchers, page=0, is_admin_view=False):
             month_c = (ch_data.get("monthly") or {}).get(month_str, 0)
             life_c = ch_data.get("total", 0)
 
-            text += f"<b>{idx}. 📥 {html.escape(str(src_display))}{th_info}</b>{owner_info}\n"
-            text += f"   🆔 <code>{src_id}</code>  •  ⏱ Delay: <b>{delay_val}s</b>\n"
-            text += f"   🎛 Filters: {html.escape(flt_str)}  •  📝 Format: {html.escape(fmt_str)}\n"
-            text += f"   ⤵️ Destinations ({len(targets)}):\n"
+            text += f"<blockquote><b>{idx}. 📥 {html.escape(str(src_display))}</b>\n"
+            if src_thread:
+                text += f"📌 Topic: <code>{src_thread}</code>\n"
+            if is_admin_view:
+                text += f"👤 Owner: <code>{w.get('user_id')}</code>\n"
+            text += f"🆔 <code>{src_id}</code>\n"
+            text += f"⏱ Delay: <b>{delay_val}s</b>\n"
+            text += f"🎛 Filters: {html.escape(flt_lines[0])}\n"
+            for extra in flt_lines[1:]:
+                text += f"   {html.escape(extra)}\n"
+            text += f"📝 Format: {html.escape(fmt_lines[0])}\n"
+            for extra in fmt_lines[1:]:
+                text += f"   {html.escape(extra)}\n"
+            text += f"📤 <b>Destinations ({len(targets)})</b>\n"
             for t in targets:
                 dst_id = t.get('dest_id')
                 dst_display = t.get('dest_title') or str(dst_id)
-                dst_th = f" (Topic: {t['dest_thread']})" if t.get('dest_thread') else ""
-                text += f"      • {html.escape(str(dst_display))}{dst_th} (<code>{dst_id}</code>)\n"
-            text += (
-                "   📊 <b>Copied Stats</b>\n"
-                f"      📅 Today Copied: <code>{today_c}</code>  |  🗓️ Weekly Copied: <code>{week_c}</code>\n"
-                f"      📆 Monthly Copied: <code>{month_c}</code>  |  ♾️ Lifetime Copied: <code>{life_c}</code>\n\n"
-            )
+                dst_th = f"  •  Topic: {t['dest_thread']}" if t.get('dest_thread') else ""
+                text += f"• {html.escape(str(dst_display))}\n"
+                text += f"   <code>{dst_id}</code>{dst_th}\n"
+            text += "📊 <b>Copied Stats</b>\n"
+            text += f"📅 Today: <code>{today_c}</code>  •  🗓️ Week: <code>{week_c}</code>\n"
+            text += f"📆 Month: <code>{month_c}</code>  •  ♾️ Lifetime: <code>{life_c}</code>\n"
+            text += "</blockquote>\n\n"
 
-        text += "<i>Routes are ordered oldest → newest; the latest watcher is on the last page.</i>\n"
+        text += "<i>Oldest → newest • latest watcher on the last page.</i>\n"
         return text, page_num, total_pages, start_idx, page_items
 
     # Start at 4 watchers/page; if any page would exceed Telegram's message limit, step down to 3 (then 2, 1).
@@ -3592,9 +3640,9 @@ async def build_watchers_page_ui(user_watchers, page=0, is_admin_view=False):
     for rel_idx in range(len(page_items)):
         abs_idx = start_idx + rel_idx
         full_markup.append([
-            InlineKeyboardButton(f"⏱ Time #{abs_idx + 1}", callback_data=f"watchers_edit:timing:{page}:{abs_idx}:{admin_flag}"),
-            InlineKeyboardButton(f"🛰 Source #{abs_idx + 1}", callback_data=f"watchers_edit:source:{page}:{abs_idx}:{admin_flag}"),
-            InlineKeyboardButton(f"🎯 Dest #{abs_idx + 1}", callback_data=f"watchers_edit:dest:{page}:{abs_idx}:{admin_flag}"),
+            InlineKeyboardButton(f"⏱ Time {abs_idx + 1}", callback_data=f"watchers_edit:timing:{page}:{abs_idx}:{admin_flag}"),
+            InlineKeyboardButton(f"📥 Source {abs_idx + 1}", callback_data=f"watchers_edit:source:{page}:{abs_idx}:{admin_flag}"),
+            InlineKeyboardButton(f"📤 Dest {abs_idx + 1}", callback_data=f"watchers_edit:dest:{page}:{abs_idx}:{admin_flag}"),
         ])
 
     if total_pages > 1:
@@ -3629,7 +3677,6 @@ async def build_watchers_page_ui(user_watchers, page=0, is_admin_view=False):
     ])
 
     return text, InlineKeyboardMarkup(full_markup)
-
 
 @app.on_callback_query(filters.regex(r"^view_watchers_menu$"))
 async def view_watchers_callback(client: Client, query: CallbackQuery):
